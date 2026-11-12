@@ -1,0 +1,4 @@
+# Keep historical upstream screenshots out of the source archive.
+docs/*.png export-ignore
+*.bat text eol=crlf
+*.ps1 text eol=crlf
