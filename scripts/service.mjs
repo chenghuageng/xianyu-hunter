@@ -92,7 +92,15 @@ async function start() {
     child.unref();
     const state = { app: 'XianyuMonitor', pid: child.pid, instanceId, controlToken, port, appDir, startedAt: new Date().toISOString() };
     fs.writeFileSync(`${statePath}.tmp`, JSON.stringify(state, null, 2), { mode: 0o600 });
-    fs.renameSync(`${statePath}.tmp`, statePath);
+    try {
+      fs.renameSync(`${statePath}.tmp`, statePath);
+    } catch (error) {
+      // The server also records its identity when it starts listening. On Windows
+      // EFS the concurrent replacement can fail even though that record is valid.
+      const saved = readState();
+      if (saved?.instanceId !== instanceId || saved.pid !== child.pid || saved.controlToken !== controlToken) throw error;
+      fs.unlinkSync(`${statePath}.tmp`);
+    }
     for (let index = 0; index < 60; index++) {
       const ownHealth = await ownedService(state);
       if (ownHealth && !ownHealth.ready) throw new Error('Service health check failed; inspect the local service log.');

@@ -9,7 +9,7 @@
 | `npm ci --prefer-offline --no-fund` | 从锁文件安装依赖，2026-11-07 安装时审计 245 个包，返回 0 个已知漏洞。 |
 | `npm audit --omit=dev` | 2026-11-12 复查 245 个依赖，0 个已知漏洞。 |
 | `npm test` | 65 项通过，0 项失败或跳过。包含 53 项核心业务及 SQLite、1 项 Windows DPAPI、11 项 HTTP/Web 后台测试。Edge 浏览器实测了管理页面的设置、商品、回复和更新交互。 |
-| `npm run test:delivery` | 10 项通过，0 项跳过。Windows PowerShell 分离更新进程执行了升级及自动回滚，使用测试数据和本地构造的发行包。 |
+| `npm run test:delivery` | 11 项通过，0 项跳过。包含 Windows EFS 服务状态文件替换冲突回归。Windows PowerShell 分离更新进程执行了升级及自动回滚，使用测试数据和本地构造的发行包。 |
 | `powershell -File scripts/install-startup.ps1 -AtBoot -Preview` | 预览返回 AtBoot=true、AtLogOn=false、RequiresPassword=true，唤醒时间 06:50。实际注册和重启在运行机执行。 |
 | `node test/manual/measure.mjs` | 在同一开发机以 5 万商品、2 万卖家运行 3 个实际 HTTP 入口，每个取 20 次请求的 P95。2026-11-07 测得启动健康检查 648 ms，概览 / 商品首页 / 卖家首页 P95 分别为 49 / 3 / 2 ms。测量仅覆盖本机后台。 |
 
@@ -29,3 +29,5 @@
 在开发机通过 `npm run package:portable -- --replace` 构建 ZIP，另附 SHA256 校验文件。运行机可在解压后双击 `verify-installed.bat`，它会用包内 Node 在临时目录检查 SQLite、服务身份、管理页面、概览、两轮模拟询价及回复分类和服务停止。开发机的包校验和耗时随包单独记录。目标机操作见 [部署说明](DEPLOYMENT.md)。
 
 尚待外部验证的项目包括第二台干净 Windows 10/11 的首次安装、无人登录重启与唤醒、从正式 GitHub Release 下载升级、真实 AI 供应商响应，以及闲鱼授权后的搜索、可靠首次发布时间、消息发送和回复读取。当前可用路径为本地手工数据和模拟测试。GitHub Actions 工作流已提供，远端执行待 Fork 建立。
+
+启动修复同时保留 BAT 文件的 CRLF 字节，覆盖源码导出和便携包入口。开发机实际双击等效启动已验证，管理后台健康接口返回正常。

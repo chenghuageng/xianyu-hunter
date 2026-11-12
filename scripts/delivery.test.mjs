@@ -160,6 +160,39 @@ async function fixtureApp(dir, version, breakStartup = false) {
   fs.writeFileSync(path.join(dir, '.portable-install.json'), JSON.stringify({ app: 'XianyuMonitor', version, arch: process.arch }));
 }
 
+test('launcher accepts its server identity after an EFS replacement conflict', {skip:process.platform !== 'win32'}, async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'xianyu-efs-test-'));
+  const app = path.join(directory, 'app'), data = path.join(directory, 'data');
+  fs.mkdirSync(data);
+  const database = new DatabaseSync(path.join(data, 'database.sqlite'));
+  database.close();
+  await fixtureApp(app, '1.0.0');
+  const preload = path.join(directory, 'efs-conflict.mjs');
+  fs.writeFileSync(preload, `
+    import fs from 'node:fs';
+    const rename = fs.renameSync;
+    fs.renameSync = (source, destination) => {
+      if (source.endsWith('service.json.tmp')) {
+        // Reproduce the server winning the identity write before replacement fails.
+        fs.copyFileSync(source, destination);
+        throw Object.assign(new Error('simulated EFS replacement conflict'), {code:'EXDEV'});
+      }
+      return rename(source, destination);
+    };
+  `);
+  const env = {...process.env, XIANYU_MONITOR_DATA_DIR:data, PORT:String(await freePort()), TEST_MODE:'true', PRODUCTION_MODE:'false'};
+  const command = path.join(app, 'scripts', 'service.mjs');
+  try {
+    await run(process.execPath, ['--import',preload,command,'start'], {env});
+    const status = JSON.parse((await run(process.execPath,[command,'status'],{env})).stdout);
+    assert.equal(status.healthy,true);
+    assert.equal(fs.existsSync(path.join(data,'service.json.tmp')),false);
+  } finally {
+    await run(process.execPath,[command,'stop'],{env});
+    if (path.dirname(directory) === path.resolve(os.tmpdir()) && path.basename(directory).startsWith('xianyu-efs-test-')) fs.rmSync(directory,{recursive:true,force:true,maxRetries:5,retryDelay:200});
+  }
+});
+
 test('launcher chooses a free port, remains single-instance and leaves unrelated listener intact', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
   const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'xianyu-launch-test-'));
   const app = path.join(fixture, 'app'), data = path.join(fixture, 'data');
