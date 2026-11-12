@@ -32,11 +32,17 @@ try {
   fs.mkdirSync(path.join(payload, 'runtime'));
   fs.copyFileSync(process.execPath, path.join(payload, 'runtime', 'node.exe'));
   const installedLicense = path.join(path.dirname(process.execPath), 'LICENSE');
-  const license = fs.existsSync(installedLicense) ? fs.readFileSync(installedLicense, 'utf8') : await (async () => {
-    const response = await fetch(`https://raw.githubusercontent.com/nodejs/node/v${process.versions.node}/LICENSE`, { signal: AbortSignal.timeout(30_000) });
-    if (!response.ok) throw new Error(`Node license download failed: HTTP ${response.status}`);
-    return response.text();
-  })();
+  const downloadedLicense = path.join(staging, 'node-runtime-LICENSE');
+  if (!fs.existsSync(installedLicense)) {
+    // Windows PowerShell honors the machine's network/proxy settings.
+    const download = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      "$ErrorActionPreference='Stop'; Invoke-WebRequest -UseBasicParsing -Uri $env:XIANYU_LICENSE_URL -OutFile $env:XIANYU_LICENSE_TARGET -TimeoutSec 30"], {
+      env: { ...process.env, XIANYU_LICENSE_URL: `https://raw.githubusercontent.com/nodejs/node/v${process.versions.node}/LICENSE`,
+        XIANYU_LICENSE_TARGET: downloadedLicense }, stdio:'inherit', windowsHide:true, timeout:45_000,
+    });
+    if (download.status !== 0) throw new Error('Node runtime license download failed. Check Windows network/proxy settings.');
+  }
+  const license = fs.readFileSync(fs.existsSync(installedLicense) ? installedLicense : downloadedLicense, 'utf8');
   if (!license.includes('Copyright') || license.length < 1000) throw new Error('Node license text is invalid.');
   fs.writeFileSync(path.join(payload, 'runtime', 'LICENSE'), license);
   fs.writeFileSync(path.join(payload, 'THIRD-PARTY-NOTICES.md'), `# Third-party provenance\n\nBased on https://github.com/Disrush/xianyu-hunter (baseline de268ba). The upstream package declares MIT; the baseline did not contain a complete LICENSE file. Confirm the upstream permission text before public redistribution.\n\nNode.js ${process.version}: see runtime/LICENSE. npm dependencies retain their LICENSE/NOTICE files under node_modules. Chromium, if installed, retains its own license files in browsers.\n`);

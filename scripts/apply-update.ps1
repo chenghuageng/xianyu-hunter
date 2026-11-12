@@ -26,8 +26,11 @@ function MoveApplication([string]$Source, [string]$Destination) {
   $parent = Split-Path -Parent $installDir
   if (-not (Within $parent $resolvedSource) -and -not (Within $jobDir $resolvedSource)) { throw 'Unsafe application move source.' }
   if ((Split-Path -Parent $resolvedDestination) -ne $parent) { throw 'Unsafe application move destination.' }
+  if ([IO.Path]::GetPathRoot($resolvedSource) -ne [IO.Path]::GetPathRoot($resolvedDestination)) { throw 'Application directory switch requires the same volume.' }
   for ($attempt=0; $attempt -lt 20; $attempt++) {
-    try { Move-Item -LiteralPath $resolvedSource -Destination $resolvedDestination -ErrorAction Stop; return }
+    # Directory.Move performs a same-volume directory rename. Move-Item can move
+    # children separately and nest a retry inside an existing destination.
+    try { [IO.Directory]::Move($resolvedSource, $resolvedDestination); return }
     catch { if ($attempt -eq 19) { throw }; Start-Sleep -Milliseconds 250 }
   }
 }
