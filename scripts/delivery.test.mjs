@@ -7,7 +7,7 @@ import net from 'node:net';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createHash, randomUUID } from 'node:crypto';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { UpdateManager, inMonitoringWindow, isNewerVersion } from '../lib/updater.mjs';
 const exec = promisify(execFile);
@@ -183,7 +183,7 @@ test('launcher accepts its server identity after an EFS replacement conflict', {
   const env = {...process.env, XIANYU_MONITOR_DATA_DIR:data, PORT:String(await freePort()), TEST_MODE:'true', PRODUCTION_MODE:'false'};
   const command = path.join(app, 'scripts', 'service.mjs');
   try {
-    await run(process.execPath, ['--import',preload,command,'start'], {env});
+    await run(process.execPath, ['--import',pathToFileURL(preload).href,command,'start'], {env});
     const status = JSON.parse((await run(process.execPath,[command,'status'],{env})).stdout);
     assert.equal(status.healthy,true);
     assert.equal(fs.existsSync(path.join(data,'service.json.tmp')),false);
