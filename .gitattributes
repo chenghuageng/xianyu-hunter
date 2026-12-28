@@ -1,0 +1,5 @@
+# Keep historical upstream screenshots out of the source archive.
+docs/*.png export-ignore
+# Preserve CRLF bytes in git archive as well as checkouts for cmd.exe.
+*.bat -text whitespace=blank-at-eol,blank-at-eof,space-before-tab,cr-at-eol
+*.ps1 text eol=crlf

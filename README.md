@@ -1,275 +1,105 @@
-<div align="center">
+# 闲鱼小米 12S Pro 智能监测与询价系统
 
-# 🐟 闲鱼扫货助手
+基于 [Disrush/xianyu-hunter](https://github.com/Disrush/xianyu-hunter) 二次开发的 Windows 本地 Web 应用。目标是发现当天首次发布的完整小米 12S Pro，排除错误商品，对未联系过的卖家生成购买凭证询价，并保存后续回复。
 
-**告别手动翻页、逐个砍价的低效扫货方式**
+**本地可用；真实闲鱼搜索、发送和回复读取均未获授权验证。** 可导入已合法取得的商品，筛选、生成询价、登记人工发送、录入回复并导出日报；也可在独立测试库走完模拟流程。版本以 `package.json` 为准。本地版本未发布为 GitHub Release。
 
-AI 帮你搜、帮你筛、帮你聊 —— 你只需要告诉它"你想买什么"
+## 可以使用的本地功能
 
-[![Node.js](https://img.shields.io/badge/Node.js-18+-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
-[![Playwright](https://img.shields.io/badge/Playwright-Chromium-2EAD33?logo=playwright&logoColor=white)](https://playwright.dev/)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+- 多关键词、价格、地区、个人闲置、包含/排除词与采集数量设置。
+- 规则与可选 AI 两级筛选；无法证明首次发布时间的商品进入“发布时间待核实”。
+- SQLite 商品与稳定 seller_id 去重；发送前事务检查，发送结果不确定时保留保护记录。
+- 发票、原始购买渠道、订单截图询价草稿；已知渠道或发票信息时调整提问。
+- 卖家回复 A—G 分类、商品/卖家/联系历史、任务状态和日报。
+- 北京时间默认 07:00、07:30、07:50 调度，暂停、立即运行和中断后继续处理。
+- 用户数据目录、每日数据库备份、恢复、Windows 后台启动控制与 portable 构建工具。
 
-</div>
+各功能的实际测试结果以 [测试报告](docs/TEST-REPORT.md) 为准。真实平台授权、自己的 GitHub Fork、正式 Release 和第二台干净 Windows 的验证仍需外部条件。
 
----
+## Windows 使用者：portable 启动
 
-## 痛点
+1. 取得最终验收后的 `XianyuMonitor-v<版本>-portable-win-x64.zip` 和对应 `.sha256`，核对 SHA256。
+2. 解压至当前用户可写的固定目录，如 `%LOCALAPPDATA%\Programs\XianyuMonitor`。不要把用户数据放在程序目录内。
+3. 双击 `start.bat`。包内自带 Node.js 与依赖，第二台电脑不需要 Codex、Git 或 npm。
+4. 健康检查成功后浏览器打开本机后台，通常为 [http://127.0.0.1:3000](http://127.0.0.1:3000)。占用时启动器尝试备用端口，不结束其他应用。
+5. 在“设置”填写监测条件、运行时间与可选 AI 配置。
 
-在闲鱼买一台二手 MacBook，你会遇到这些问题：
+关闭浏览器不会退出后台。使用包内 `status.bat`、`stop.bat`、`restart.bat` 查看状态、停止或重启。完整说明见 [Windows 部署](docs/DEPLOYMENT.md)。当前尚未在独立干净的 Windows 10/11 电脑完成安装验收。
 
-**搜索结果质量差** — 搜"MacBook Air M2 16G"，出来一堆手机壳、贴膜、维修服务、求购帖。参数越长尾、越具体，搜索结果里的噪声越多，翻5页才能挑出几个靠谱的。
+## 开发者：源码运行
 
-**标题党泛滥** — 标题写着"99新 无划痕"，点进详情页一看："轻微磕碰、电池健康82%、屏幕有一条细划痕"。不打开详情页，光看标题根本判断不了真实情况。
+本次工作区为 `E:\chatgpt\xianyu`；初次检查时 `D:\Projects\xianyu-hunter` 不存在。从上游基线 `de268ba` 继续开发，`upstream` 只用于拉取；指定的 Fork 所有者是 `chenghuageng`。在 Fork 创建并核实之前，不向远端推送。
 
-**平台筛选形同虚设** — 闲鱼的"几成新"完全靠卖家自己勾，8成新和99新混在一起。想知道真实成色？只能一个个点进去看图和描述。
+开发环境需要 **Node.js 22.16 或更新版本**。升级最低版本是为了使用 Node 内置 `node:sqlite` 及其一致性备份能力，减少 Windows 原生 SQLite 扩展编译依赖；继续使用 JavaScript、Express、WebSocket 和 Playwright。
 
-**砍价是体力活** — 好不容易筛出几个，还得一个个打招呼、问成色、问电池、问能不能包邮、试探底价……十几个卖家，每个都重复同样的对话流程。
-
-> **一个下午过去了，你只聊了3个卖家，还没一个谈拢。**
-
-这个工具就是来解决这个问题的 —— **让 AI 帮你海量扫、逐个筛、自动聊。**
-
----
-
-## 看看实际效果
-
-### 一个任务搜 123 件商品，AI 自动筛到 8 件，同时跟 5 个卖家聊
-
-![商品列表](docs/product-list.png)
-
-### AI 逐个打开详情页，像老买家一样判断每件商品
-
-> "电池健康87%不满足90%以上要求" / "价格3999在范围内，屏幕完美无划痕" / "商品是MacBook Pro不是Air，不符合需求"
-
-![细筛日志](docs/fine-filter.png)
-
-### 自动跟卖家聊天、询价、砍价 —— 全程日志可追踪
-
-![聊天日志](docs/auto-chat.png)
-
-### 手机上打开闲鱼：已经聊开了
-
-<div align="center">
-<img src="docs/xianyu-chat-1.png" width="270">&nbsp;&nbsp;<img src="docs/xianyu-chat-2.png" width="270">&nbsp;&nbsp;<img src="docs/xianyu-chat-3.png" width="270">
-</div>
-
-<br>
-
-> 上面是真实运行结果。一个任务下来，十几个卖家已经在跟"你"热聊了 —— "可以再少点嘛"、"好的~"、"电池健康多少呀"、"能少点嘛~我急着用嘞"…… 卖家完全以为在跟真人说话。
-
----
-
-## 为什么卖家愿意聊？—— 因为有「人设」
-
-这不是那种发一句"最低多少"就完事的脚本。
-
-**内置的 AI 人设是一个高情商女大学生买家**，说话有温度、有策略、有节奏：
-
-- 开场先夸商品、拉近距离："哇这个成色好好呀~还在吗"
-- 中场自然地了解信息："电池健康怎么样呢~有没有磕碰呀"
-- 砍价时卖萌示弱而不是冷冰冰丢数字："有点超预算了耶🥺 能再少一丢丢嘛~"
-- 每条消息控制在 15 字以内，像真人一样分条发送
-- 语气词、表情、波浪号自然穿插，不会被识别为机器人
-
-**卖家的真实反应**（来自上面的截图）：
-- "好的~"、"哇 那挺新的~"、"可以嘛~" —— 卖家在配合聊天
-- "可以发快递麻~"、"算了 妹妹 m4的得在现场" —— 卖家在主动推进交易
-- "底价了"、"实价了~" —— 砍价流程自然推进到底价
-
-**人设完全可自定义**：换成男大学生、数码发烧友、精打细算的宝妈……任何你想要的沟通风格，在新建任务时直接改就行。
-
----
-
-## 省钱设计 & 聊天记忆
-
-### 💰 两轮筛选，极致省 Token
-
-不是每件商品都调用大模型。两轮筛选的设计大幅减少 API 消耗：
-
-| 阶段 | 做什么 | API 调用量 |
-|------|--------|-----------|
-| **粗筛** | 只看标题，15个一批送给AI判断 | 123件商品 ≈ 9次调用 |
-| **细筛** | 只有粗筛通过的才打开详情页深度判断 | 27件通过 = 27次调用 |
-| **聊天** | 只有细筛通过的才发起聊天 | 8件通过 = 8个会话 |
-
-> 123 件商品，全流程下来大约 **40+ 次 API 调用**，用 DeepSeek V3 大约 ¥0.05 ~ ¥0.3。如果全部都做细筛再聊天，费用要翻 10 倍。
-
-### 🧠 聊天会话记忆
-
-- 每个卖家的完整对话历史都保存在本地
-- **任务中断后重启，自动从上次位置继续聊**，不会重复发消息、不会丢上下文
-- 等待卖家回复期间零消耗，有新消息才触发 AI 生成回复
-- 自动判断目标是否达成（谈妥/被拒/商品下架），不在死单上浪费时间
-
----
-
-## 全部可自定义
-
-<img src="docs/create-task.png" width="420" align="right">
-
-不只是填关键词这么简单。每个任务都可以精细配置：
-
-**搜索条件**
-- 多关键词（逗号分隔）
-- 价格区间、地区、仅个人闲置
-
-**AI 筛选规则**
-- 用自然语言描述你的需求
-- 粗筛 / 细筛 Prompt 都可以自定义
-
-**砍价策略**
-- 心理价位、砍价节奏、底线
-- "先夸再砍"还是"直接报价"
-
-**聊天人设**
-- 默认高情商女大学生
-- 可改为任何风格
-
-<br clear="right">
-
----
-
-## 它能做什么？
-
-> "我想买一台 MacBook Air M2，成色9新以上，电池健康90%+，预算4000以内"
-
-你只需要像这样描述需求，然后：
-
-| 步骤 | 做什么 | 谁来做 |
-|:---:|--------|:---:|
-| 1 | 在闲鱼搜索多个关键词，自动翻页采集商品 | 🤖 |
-| 2 | 根据标题批量粗筛，排除明显不相关的 | 🤖 |
-| 3 | 逐个打开详情页，深度判断是否符合需求 | 🤖 |
-| 4 | 用高情商人设跟卖家聊天、询价、砍价 | 🤖 |
-| 5 | 看看结果，挑一个满意的下单 | **你** |
-
-整个过程你可以在实时看板上全程围观。
-
-## 30 秒上手
-
-```bash
-git clone https://github.com/Disrush/xianyu-shopping-assistant.git
-cd xianyu-shopping-assistant
-npm install
-npx playwright install chromium
-npm start
+```powershell
+npm ci
+npm test
+node scripts/service.mjs start --open
 ```
 
-打开 http://localhost:3000 → 点「设置」配置 API Key → 点「新建任务」开始扫货
+前台调试可用 `npm start`，按 Ctrl+C 退出。开发分支使用 `develop` 与 `feature/*`；不要在 `main` 长期开发。
 
-> **Windows 用户** 更简单：双击 `start.bat`，全自动安装启动
+## 首次配置与 AI
 
-## 支持的 AI 服务商
+在后台“设置”填写服务商、OpenAI compatible Base URL、模型名和 API Key。支持 OpenAI、DeepSeek、Qwen、SiliconFlow、Moonshot、OpenRouter 和自定义兼容端点；模型是否可用以供应商实际账号权限为准。更换供应商后同时确认地址与模型名。
 
-开箱预设了 **8 大主流服务商**，也可以填任何 OpenAI 兼容的自定义端点：
+Windows 上用当前用户的 DPAPI 加密保存 API Key，界面只显示掩码。输入留空会保留原值。换电脑或 Windows 用户时重新输入密钥；数据库、备份和旧配置仍须私下保管。
 
-| 服务商 | 推荐模型 | 说明 |
-|--------|---------|------|
-| **DeepSeek** | DeepSeek V3 | 性价比之王，中文能力强 |
-| **OpenRouter** | 自选 | 聚合平台，一个 Key 用几百个模型 |
-| **OpenAI** | GPT-4o Mini | 经典选择 |
-| **通义千问** | Qwen Plus | 阿里出品，国内直连快 |
-| **SiliconFlow** | DeepSeek V3 | 硅基流动，国内平台免翻墙 |
-| **智谱 AI** | GLM-4 Flash | 免费额度多 |
-| **Moonshot** | Kimi 128K | 长上下文 |
-| **Groq** | Llama 3.3 70B | 推理最快 |
-| **自定义** | 任意 | 填入你自己的 Base URL |
+AI 未配置时仍可启动、管理历史和执行基础规则。AI 请求失败不会删除业务数据；信息不足或分析失败的商品保留待核实。AI 判定不能把“最近活跃/擦亮/编辑”当作首次发布时间。
 
-> 💡 **推荐**：用 DeepSeek V3 或 GPT-4o Mini，性价比最高。
+## 监测、询价与回复
 
-## 更多截图
+默认关键词为“小米 12S Pro”“小米12S Pro”“小米12spro”“12S Pro”“12spro”“Xiaomi 12S Pro”，价格不限。“当天”按 `Asia/Shanghai` 的当天 00:00 至任务执行时间计算。需要缩短范围时，在设置填写最近 1—24 个小时，跨过北京时间零点的商品仍会排除。
 
-<details>
-<summary><b>搜索采集 & 粗筛日志</b></summary>
-<br>
+未验证的平台搜索会在任务记录中说明限制。手工导入或测试数据必须保留稳定商品 ID 和 seller_id；昵称不能代替 seller_id。只有来源明确的首次发布时间才能用于“今日首次发布”判定。
 
-![搜索与粗筛日志](docs/search-logs.png)
+首次运行前，在“卖家历史 → 登记以前联系过的卖家”粘贴已核实的稳定 `seller_id`，每行一个，勾选确认后登记。可在发现商品之前登记；实际聊天日期未知时留空。后台不能自行读取既往闲鱼聊天，请先核对本地历史的覆盖范围。
 
-5页搜索采集 123 个商品 → AI 标题粗筛只保留 27 个相关的
+符合条件的商品生成礼貌的凭证询价草稿。在平台能力开放前，由用户在闲鱼人工发送，再在后台明确登记“已人工发送”。不要在尚未发送时登记成功。对成功、预留或结果不确定的历史联系，系统阻止重复首次询价；同一卖家换商品也不例外。
 
-</details>
+卖家回复可在后台录入并分类为：A 有发票、B 有官方订单、C 其他凭证、D 无凭证、E 稍后提供、F 未明确回答、G 拒绝提供。分类只表示卖家的文字声明，不证明凭证真实，也不替代人工购买判断。
 
-<details>
-<summary><b>细筛日志 —— AI 逐个分析给理由</b></summary>
-<br>
+如果只想先看完整流程，双击 `scripts\test-mode.bat`，打开概览后点“立即运行”。它使用独立的模拟数据、卖家、回复与测试库；退出可在概览点击“退出后台服务”。演练对实际卖家没有影响。
 
-![细筛日志](docs/fine-filter.png)
+需要手工登录时，可先运行 portable 包内 `install-browser.bat`，再双击 `scripts\manual-login.bat`。此入口只打开官方首页，由用户自行登录；不会自动访问聊天页。第二台电脑必须重新登录，不复制 Cookie 或 `browser-data`。手工登录及 `PRODUCTION_MODE=true` 都不能代替真实自动搜索/发送授权。本次未执行真实账号登录。
 
-每个商品都有明确的通过/不通过理由，比人工筛选更一致
+## 定时与主运行节点
 
-</details>
+后台可修改时刻、暂停调度或立即运行。同一任务不能并发重复执行。默认早间任务以 08:00 前完成为目标，失败原因会保留，下一轮继续处理未完成商品。
 
-<details>
-<summary><b>自动聊天日志</b></summary>
-<br>
+双击 `install-startup.bat` 可注册当前用户登录启动及 06:50 计划任务。若要求重启后无人登录也能运行，请按部署说明在目标机注册 `-AtBoot` 模式并重启验证。关机或深度睡眠可能错过扫描，请在 06:50—08:10 保持开机、联网、不休眠。[Windows 部署](docs/DEPLOYMENT.md)
 
-![自动聊天](docs/auto-chat.png)
+**同一个闲鱼账号只指定一台主运行电脑。** 全新正式数据目录默认关闭主节点，独立演示模式默认启用。 在“设置”中只对运行机启用“主运行节点”，开发机关闭。第一版数据保存在各自本地，没有跨电脑中央锁。开发机测试使用独立测试目录，不与运行机同时执行真实业务。
 
-逐个发起聊天 → 发送开场白 → 等待回复 → 持续监控跟进
+## 数据、日志与备份
 
-</details>
+测试模式默认使用独立的 %LOCALAPPDATA%\XianyuMonitor-Test，显式指定的数据目录优先。正式用户数据目录：`%LOCALAPPDATA%\XianyuMonitor`。包含 `database.sqlite`、`config.json`、`logs`、`backups`、`browser-data` 和服务/更新状态。需要自定义位置时，在启动前设置 `XIANYU_MONITOR_DATA_DIR` 为绝对路径，并在后续启动、备份、更新时保持一致。
 
-## 项目结构
+后台“备份”支持立即备份、查看和恢复。每日备份至少保留最近 7 份，升级和恢复前额外备份。不要直接复制正在写入的 SQLite 主文件；使用应用备份功能取得一致性快照。旧 `data/tasks.json` 会先保留备份，再事务迁入 SQLite，源文件不会删除。
 
-```
-├── server.mjs           # Express + WebSocket 主服务
-├── start.bat            # Windows 一键启动
-├── public/
-│   ├── index.html       # 看板界面
-│   ├── app.js           # 前端逻辑（任务管理、配置、实时更新）
-│   └── style.css        # 暗色主题样式
-├── lib/
-│   ├── config.mjs       # API 配置管理（多供应商支持）
-│   ├── ai.mjs           # LLM 调用、Prompt 工程
-│   ├── task.mjs         # 任务流水线编排
-│   ├── search.mjs       # 闲鱼搜索与商品采集
-│   ├── filter.mjs       # AI 粗筛 / 细筛
-│   ├── chat.mjs         # 自动聊天引擎
-│   ├── login.mjs        # 登录状态检测
-│   ├── browser.mjs      # Playwright 浏览器管理
-│   └── utils.mjs        # 工具函数
-└── data/                # 运行时数据（gitignore）
+日志查看后台任务页或数据目录 `logs`。提交问题前检查内容并去除账号、凭证和个人信息。恢复旧备份后应核对备份之后的实际联系，避免把较旧业务数据当成最新历史。详见 [数据迁移](docs/DATA-MIGRATION.md) 和 [故障排查](docs/TROUBLESHOOTING.md)。
+
+## 构建、第二台电脑升级
+
+```powershell
+node --test scripts/delivery.test.mjs
+node scripts/build-portable.mjs
+# 重建同版本产物：增加 --replace
+# 打包 Chromium：增加 --with-browser
 ```
 
-## 常见问题
+构建输出在 `dist`，使用文件白名单排除用户数据和浏览器登录资料。源码升级先备份，再同步自己的开发分支、运行 `npm ci` 并重启。portable 更新使用自己的 GitHub Release，校验包、备份数据、安装、迁移、健康检查和失败回滚。北京时间 07:00—08:00 拒绝开始更新。详见 [升级流程](docs/UPDATE.md)。
 
-<details>
-<summary><b>首次运行要登录吗？</b></summary>
-是的。首次启动时会弹出 Chromium 浏览器，你需要在闲鱼网页端手动登录一次。之后登录状态会自动保持。
-</details>
+代码通过自己的 Fork/Release 同步；数据库、API Key、聊天记录和 Cookie 不通过 GitHub 同步。目标仓库为 `chenghuageng/xianyu-hunter`，正式 Release 应由账号所有者确认后发布。
 
-<details>
-<summary><b>遇到滑块验证怎么办？</b></summary>
-在弹出的浏览器窗口中手动完成验证即可，系统会自动检测并等待你完成，之后继续执行。
-</details>
+## 文档与授权
 
-<details>
-<summary><b>任务中断了数据会丢吗？</b></summary>
-不会。所有进度实时保存，重新启动任务会从上次中断的阶段恢复。聊天会话的完整上下文也会保留，续聊时不会重复发消息。
-</details>
+- [需求基线与验收清单](docs/REQUIREMENTS.md)
+- [架构说明](docs/ARCHITECTURE.md)
+- [部署](docs/DEPLOYMENT.md)、[升级](docs/UPDATE.md)、[数据迁移](docs/DATA-MIGRATION.md)
+- [测试方法](docs/TESTING.md)、[测试报告](docs/TEST-REPORT.md)
+- [安全说明](docs/SECURITY.md)、[故障排查](docs/TROUBLESHOOTING.md)
+- [初始审计](docs/CURRENT-STATE.md)、[风险清单](docs/RISKS.md)
 
-<details>
-<summary><b>API Key 安全吗？</b></summary>
-API Key 仅保存在你本地的 <code>data/config.json</code> 中，该文件已加入 .gitignore，不会被提交或上传。
-</details>
-
-<details>
-<summary><b>一次任务大概花多少 API 费用？</b></summary>
-取决于商品数量和聊天轮次。典型场景（搜3页、筛选50个、聊天5个卖家）大约消耗 ¥0.05 ~ ¥0.3，两轮筛选设计把调用量压到了最低。
-</details>
-
-<details>
-<summary><b>会不会被闲鱼封号？</b></summary>
-本工具使用真实浏览器（非接口调用），消息频率有随机延迟控制，模拟真人操作。但任何自动化工具都有风险，建议不要在主力账号上高频使用。
-</details>
-
-## 环境要求
-
-- **Node.js** v18+（[下载](https://nodejs.org/)）
-- **操作系统** Windows / macOS / Linux
-- **网络** 能访问闲鱼(goofish.com) + 你选择的 AI 服务商
-
-## License
-
-MIT — 随便用，觉得有用给个 Star ⭐
+上游 `package.json` 声明 MIT，但基线未附完整 LICENSE 文件。正式对外分发前应确认上游授权文本；构建包保留来源说明及 Node/npm 依赖许可证。仓库中的上游历史截图不作为本版本真实平台测试证据。

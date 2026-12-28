@@ -1,0 +1,35 @@
+name: Windows release checks
+
+# Run manually in the user's fork. This workflow does not publish a Release.
+on: workflow_dispatch
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run test:delivery
+      - run: npm run package:portable
+      - name: Inspect the release archive and exercise its bundled runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $archive=Get-ChildItem -LiteralPath dist -Filter '*.zip' | Select-Object -First 1
+          $expected=(Get-Content -LiteralPath ($archive.FullName+'.sha256')).Split(' ')[0]
+          if((Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA256).Hash -ne $expected){throw 'Digest mismatch'}
+          $target=Join-Path $env:RUNNER_TEMP 'portable-check'
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $target
+          $app=Get-ChildItem -LiteralPath $target -Directory | Select-Object -First 1
+          & (Join-Path $app.FullName 'runtime\node.exe') (Join-Path $app.FullName 'scripts\verify-installed.mjs')
+          exit $LASTEXITCODE
