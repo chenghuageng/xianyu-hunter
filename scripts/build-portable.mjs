@@ -17,10 +17,26 @@ const staging = fs.mkdtempSync(path.join(os.tmpdir(), 'xianyu-build-'));
 const payload = path.join(staging, releaseName);
 fs.mkdirSync(payload);
 try {
-  // Explicit allowlist: runtime credentials, databases, browser profiles and Git metadata never enter the artifact.
+  // Explicit allowlist: runtime credentials, databases, browser profiles, dead legacy files, and Git metadata never enter the artifact.
+  const excludedRuntimeFiles = new Set([
+    path.join(root, 'lib', 'login.mjs'),
+    path.join(root, 'lib', 'search.mjs'),
+    path.join(root, 'lib', 'filter.mjs'),
+    path.join(root, 'lib', 'task.mjs'),
+    path.join(root, 'public', 'index.html'),
+    path.join(root, 'public', 'app.js'),
+    path.join(root, 'public', 'style.css'),
+    path.join(root, 'scripts', 'build-portable.mjs'),
+    path.join(root, 'scripts', 'delivery.test.mjs'),
+  ]);
   for (const name of ['package.json', 'package-lock.json', 'server.mjs', 'README.md', 'start.bat', 'lib', 'public', 'scripts', 'LICENSE', 'NOTICE']) {
     const source = path.join(root, name);
-    if (fs.existsSync(source)) fs.cpSync(source, path.join(payload, name), { recursive: true, dereference: false });
+    if (fs.existsSync(source)) {
+      fs.cpSync(source, path.join(payload, name), {
+        recursive: true, dereference: false,
+        filter: current => !excludedRuntimeFiles.has(path.resolve(current)),
+      });
+    }
   }
   fs.mkdirSync(path.join(payload, 'docs'));
   for (const name of ['ARCHITECTURE.md','CURRENT-STATE.md','DATA-MIGRATION.md','DEPLOYMENT.md','RISKS.md','SECURITY.md','TESTING.md','TEST-REPORT.md','TROUBLESHOOTING.md','UPDATE.md','REQUIREMENTS.md','WORK-PLAN.md']) {
@@ -48,11 +64,11 @@ try {
   fs.writeFileSync(path.join(payload, 'THIRD-PARTY-NOTICES.md'), `# Third-party provenance\n\nBased on https://github.com/Disrush/xianyu-hunter (baseline de268ba). The upstream package declares MIT; the baseline did not contain a complete LICENSE file. Confirm the upstream permission text before public redistribution.\n\nNode.js ${process.version}: see runtime/LICENSE. npm dependencies retain their LICENSE/NOTICE files under node_modules. Chromium, if installed, retains its own license files in browsers.\n`);
   fs.writeFileSync(path.join(payload, '.portable-install.json'), JSON.stringify({ app: 'XianyuMonitor', version: pkg.version, platform: 'win32', arch: process.arch, node: process.version, browsersIncluded: includeBrowser }, null, 2));
   for (const [file, command] of [['stop.bat','stop'],['restart.bat','restart'],['status.bat','status']]) {
-    fs.writeFileSync(path.join(payload, file), `@echo off\r\ncd /d "%~dp0"\r\n"%~dp0runtime\\node.exe" "%~dp0scripts\\service.mjs" ${command}\r\npause\r\n`);
+    fs.writeFileSync(path.join(payload, file), `@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\npushd "%~dp0"\r\n"%CD%\\runtime\\node.exe" "%CD%\\scripts\\service.mjs" ${command}\r\npause\r\npopd\r\n`);
   }
-  fs.writeFileSync(path.join(payload, 'install-startup.bat'), '@echo off\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\\install-startup.ps1" -Shortcuts\r\npause\r\n');
-  fs.writeFileSync(path.join(payload, 'install-browser.bat'), '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0scripts\\install-browser.mjs"\r\npause\r\n');
-  fs.writeFileSync(path.join(payload, 'verify-installed.bat'), '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0scripts\\verify-installed.mjs"\r\npause\r\n');
+  fs.writeFileSync(path.join(payload, 'install-startup.bat'), '@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\npushd "%~dp0"\r\npowershell.exe -NoProfile -ExecutionPolicy Bypass -File "%CD%\\scripts\\install-startup.ps1" -Shortcuts\r\npause\r\npopd\r\n');
+  fs.writeFileSync(path.join(payload, 'install-browser.bat'), '@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\npushd "%~dp0"\r\n"%CD%\\runtime\\node.exe" "%CD%\\scripts\\install-browser.mjs"\r\npause\r\npopd\r\n');
+  fs.writeFileSync(path.join(payload, 'verify-installed.bat'), '@echo off\r\nchcp 65001 >nul\r\nsetlocal\r\npushd "%~dp0"\r\n"%CD%\\runtime\\node.exe" "%CD%\\scripts\\verify-installed.mjs"\r\npause\r\npopd\r\n');
   // The working tree may use LF even on Windows. Ship batch entry points in cmd.exe's native format.
   for (const folder of [payload, path.join(payload, 'scripts')]) {
     for (const file of fs.readdirSync(folder).filter(name => name.endsWith('.bat'))) {

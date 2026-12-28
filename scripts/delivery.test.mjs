@@ -30,10 +30,12 @@ test('release lookup validates repository, stable version and paired checksum', 
     return new Response(JSON.stringify({ tag_name: `v${version}`, body: 'release', assets: [asset,`${asset}.sha256`].map(name => ({ name, browser_download_url: `https://github.com/test-owner/test-repo/releases/download/v${version}/${name}` })) }));
   } });
   assert.equal((await manager.check()).latest.available, true);
-  manager.repository = 'Disrush/xianyu-hunter';
-  await assert.rejects(manager.check(), /自己的/);
-  manager.repository = 'unsafe/../../repo';
-  await assert.rejects(manager.check(), /自己的/);
+  for (const bad of ['Disrush/xianyu-hunter', 'unsafe/../../repo', '../gists', 'owner/..', './repo']) {
+    manager.repository = bad;
+    await assert.rejects(manager.check(), /自己的/, bad);
+  }
+  const missingLoc = new UpdateManager({ dataDir: os.tmpdir(), projectDir: root, currentVersion: '1.0.0', repository: 'test-owner/test-repo', fetchImpl: async () => new Response(null, { status: 302 }) });
+  await assert.rejects(missingLoc.check(), /重定向缺少目标地址/);
 });
 
 test('source checkout refuses in-place automatic upgrade', async () => {
@@ -128,6 +130,39 @@ test('valid checksum with invalid ZIP keeps old service alive and resumes paused
     assert.equal(fs.readFileSync(backup,'utf8'),'old local contact database');
   } finally {
     if (path.dirname(path.resolve(fixture)) === path.resolve(os.tmpdir()) && path.basename(fixture).startsWith('xianyu-handoff-test-')) fs.rmSync(fixture,{recursive:true,force:true,maxRetries:8,retryDelay:250});
+  }
+});
+
+test('prepareUpdate failure does not call resume; dead worker with ready status does not shut down old service', { skip: process.platform !== 'win32', timeout: 30_000 }, async () => {
+  const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'xianyu-deadready-test-'));
+  const install = path.join(fixture, 'app'), data = path.join(fixture, 'data');
+  fs.mkdirSync(path.join(install, 'scripts'), { recursive: true }); fs.mkdirSync(data);
+  fs.writeFileSync(path.join(install, '.portable-install.json'), JSON.stringify({ app: 'XianyuMonitor', version: '1.0.0', arch: process.arch }));
+  const asset = `XianyuMonitor-v1.1.0-portable-win-${process.arch}.zip`;
+  const payload = Buffer.from('placeholder-bytes');
+  const fetchImpl = async url => {
+    if (url.includes('/releases/latest')) return new Response(JSON.stringify({ tag_name: 'v1.1.0', assets: [asset, `${asset}.sha256`].map(name => ({ name, browser_download_url: `https://github.com/test-owner/test-repo/releases/download/v1.1.0/${name}` })) }));
+    if (url.endsWith('.sha256')) return new Response(`${createHash('sha256').update(payload).digest('hex')}  ${asset}`);
+    return new Response(payload);
+  };
+  try {
+    // 1. prepareUpdate throws -> resume must NOT be called.
+    let resumes = 0;
+    const m1 = new UpdateManager({ dataDir: data, projectDir: install, currentVersion: '1.0.0', repository: 'test-owner/test-repo', clock: () => new Date('2026-11-05T12:00:00Z'),
+      prepareUpdate: async () => { throw new Error('busy-before-prepare'); }, resume: () => { resumes++; }, shutdown: () => {}, fetchImpl });
+    await assert.rejects(m1.apply(), /busy-before-prepare/);
+    assert.deepEqual([resumes, m1.busy], [0, false]);
+
+    // 2. Worker writes status=ready then exits immediately -> apply must reject and NOT call shutdown.
+    fs.writeFileSync(path.join(install, 'scripts', 'apply-update.ps1'), `param([string]$PlanPath)\n$jobDir = Split-Path -Parent $PlanPath\n'{"status":"ready"}' | Set-Content -LiteralPath (Join-Path $jobDir 'result.json') -Encoding UTF8\nexit 1\n`);
+    const backup = path.join(data, 'snapshot.sqlite'); fs.writeFileSync(backup, 'backup');
+    let shutdowns = 0; resumes = 0;
+    const m2 = new UpdateManager({ dataDir: data, projectDir: install, currentVersion: '1.0.0', repository: 'test-owner/test-repo', clock: () => new Date('2026-11-05T12:00:00Z'),
+      prepareUpdate: async () => ({ databaseBackup: backup }), resume: () => { resumes++; }, shutdown: () => { shutdowns++; }, fetchImpl });
+    await assert.rejects(m2.apply(), /更新器已退出/);
+    assert.deepEqual([shutdowns, resumes, m2.busy], [0, 1, false]);
+  } finally {
+    if (path.dirname(path.resolve(fixture)) === path.resolve(os.tmpdir()) && path.basename(fixture).startsWith('xianyu-deadready-test-')) fs.rmSync(fixture, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
 });
 

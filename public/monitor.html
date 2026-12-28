@@ -46,7 +46,7 @@
       </form></details><div class="table-wrap"><table><thead><tr><th>卖家 ID</th><th>昵称</th><th>商品数</th><th>首次发现</th><th>最后发现</th><th>联系状态</th><th>首次联系</th><th>最近商品状态</th><th>最近明确凭证</th><th>备注</th><th>操作</th></tr></thead><tbody id="sellers-body"></tbody></table></div></section>
     <section id="contacts" class="view"><h2>联系记录</h2><div class="table-wrap"><table><thead><tr><th>卖家</th><th>商品</th><th>发送状态</th><th>时间</th><th>结果</th></tr></thead><tbody id="contacts-body"></tbody></table></div></section>
     <section id="replies" class="view"><h2>卖家回复</h2><div class="table-wrap"><table><thead><tr><th>卖家</th><th>回复</th><th>分类</th><th>渠道</th><th>时间</th></tr></thead><tbody id="replies-body"></tbody></table></div></section>
-    <section id="runs" class="view"><h2>任务与日志</h2><h3>当前计划</h3><div class="table-wrap"><table><thead><tr><th>任务名称</th><th>配置关键词</th><th>运行时间（北京时间）</th><th>计划状态</th><th>下一次执行</th></tr></thead><tbody id="plan-body"></tbody></table></div><h3>执行历史</h3><div class="table-wrap"><table><thead><tr><th>任务类型</th><th>开始时间</th><th>计划时间</th><th>状态</th><th>发现</th><th>符合</th><th>跳过</th><th>新联系</th><th>错误</th></tr></thead><tbody id="runs-body"></tbody></table></div><h3>最近日志</h3><pre id="recent-logs"></pre></section>
+    <section id="runs" class="view"><h2>任务与日志</h2><h3>当前计划</h3><div class="table-wrap"><table><thead><tr><th>任务名称</th><th>配置关键词</th><th>运行时间（北京时间）</th><th>计划状态</th><th>下一次执行</th></tr></thead><tbody id="plan-body"></tbody></table></div><h3>执行历史</h3><div class="table-wrap"><table><thead><tr><th>任务类型</th><th>开始时间</th><th>计划时间</th><th>状态</th><th>发现</th><th>符合</th><th>跳过</th><th>新联系</th><th>错误</th></tr></thead><tbody id="runs-body"></tbody></table></div><div id="runs-pagination"></div><h3>最近日志</h3><pre id="recent-logs"></pre></section>
     <section id="settings" class="view">
       <h2>监测设置</h2>
       <form id="settings-form" class="form-grid">
@@ -73,13 +73,13 @@
         <label>模型<input id="model" type="text" list="preset-models"><datalist id="preset-models"></datalist></label>
         <label>API Base URL<input id="base-url" type="url"></label>
         <label>新 API Key（同一地址可留空）<input id="api-key" type="password" autocomplete="off"><span id="key-status"></span></label>
-        <div><button type="submit">保存 AI 设置</button></div>
+        <div><button type="submit">保存 AI 设置</button> <button id="ai-test" type="button">测试连接</button> <button id="ai-clear-key" type="button">清除密钥</button></div>
       </form>
     </section>
     <section id="backups" class="view"><div class="section-head"><h2>数据库备份</h2><button id="backup-now">立即备份</button></div><p class="note">每日自动备份保留最近 7 份。恢复前会自动另存当前数据库。</p><ul id="backup-list"></ul></section>
     <section id="updates" class="view"><h2>更新中心</h2><p id="version"></p><label>自己的 GitHub Release 仓库<input id="update-repository" placeholder="owner/repository"></label><button id="update-save">保存仓库</button> <button id="update-check">检查更新</button> <button id="update-apply">安装更新</button><pre id="update-info"></pre><p class="note">一键安装用于 portable 部署，升级前自动备份；07:00—08:00 暂停升级。开发源码目录请通过 Git 更新。</p></section>
   </main>
-  <dialog id="product-dialog"><h2 id="dialog-title"></h2><div id="dialog-content"></div><div class="dialog-actions"><button id="dialog-close">关闭</button></div></dialog>
+  <dialog id="product-dialog" closedby="any" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><div id="dialog-content"></div><div class="dialog-actions"><button id="dialog-close" type="button">关闭</button></div></dialog>
   <script src="/monitor.js" type="module"></script>
 </body>
 </html>

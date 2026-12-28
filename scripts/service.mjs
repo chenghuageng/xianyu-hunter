@@ -6,7 +6,11 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const dataDir = process.env.XIANYU_MONITOR_DATA_DIR || path.join(process.env.LOCALAPPDATA || appDir, process.env.TEST_MODE === 'true' ? 'XianyuMonitor-Test' : 'XianyuMonitor');
+const dataName = process.env.TEST_MODE === 'true' ? 'XianyuMonitor-Test' : 'XianyuMonitor';
+const dataDir = process.env.XIANYU_MONITOR_DATA_DIR
+  || (process.platform === 'win32'
+    ? path.join(process.env.LOCALAPPDATA || path.join(appDir, 'data'), dataName)
+    : path.join(process.env.XDG_DATA_HOME || path.join(process.env.HOME || appDir, '.local', 'share'), dataName));
 const statePath = path.join(dataDir, 'service.json');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function readState() { try { return JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { return null; } }
@@ -23,9 +27,13 @@ async function ownedService(state) {
   const value = await health(state.port);
   return value?.app === 'XianyuMonitor' && value.instanceId === state.instanceId && value.pid === state.pid ? value : null;
 }
+function isProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error?.code !== 'ESRCH'; }
+}
 function stateProcessAlive(state) {
-  if (!Number.isInteger(state?.pid) || state.pid <= 0) return false;
-  try { process.kill(state.pid, 0); return true; } catch { return false; }
+  return isProcessAlive(state?.pid);
 }
 async function portAvailable(port) {
   return new Promise(resolve => {
@@ -50,13 +58,16 @@ async function start() {
   const lockPath = path.join(dataDir, 'launcher.lock');
   let lock;
   try { lock = fs.openSync(lockPath, 'wx'); }
-  catch {
+  catch (error) {
+    if (error?.code !== 'EEXIST') throw error;
     let holder;
     try { holder = JSON.parse(fs.readFileSync(lockPath, 'utf8')); } catch {}
-    let alive = false;
-    if (holder?.pid) { try { process.kill(holder.pid, 0); alive = true; } catch {} }
-    if (alive || Date.now() - fs.statSync(lockPath).mtimeMs < 60_000) throw new Error('Another launcher is active. Retry in a minute.');
-    fs.unlinkSync(lockPath);
+    const alive = isProcessAlive(holder?.pid);
+    let recent = false;
+    try { recent = Date.now() - fs.statSync(lockPath).mtimeMs < 60_000; }
+    catch (statError) { if (statError?.code !== 'ENOENT') throw statError; }
+    if (alive || recent) throw new Error('Another launcher is active. Retry in a minute.');
+    try { fs.unlinkSync(lockPath); } catch (unlinkError) { if (unlinkError?.code !== 'ENOENT') throw unlinkError; }
     lock = fs.openSync(lockPath, 'wx');
   }
   fs.writeFileSync(lock, JSON.stringify({ pid: process.pid }));
@@ -79,18 +90,20 @@ async function start() {
     if (port > lastPort) throw new Error('No free local port. Existing applications were left running.');
     const instanceId = randomUUID();
     const controlToken = randomBytes(32).toString('hex');
+    const startedAt = new Date().toISOString();
     fs.mkdirSync(path.join(dataDir, 'logs'), { recursive: true });
     const out = fs.openSync(path.join(dataDir, 'logs', 'service.log'), 'a');
     const child = spawn(process.execPath, [path.join(appDir, 'server.mjs')], {
       cwd: appDir, detached: true, windowsHide: true, stdio: ['ignore', out, out],
       env: { ...process.env, PORT: String(port), XIANYU_MONITOR_DATA_DIR: dataDir,
         XIANYU_MONITOR_INSTANCE_ID: instanceId, XIANYU_MONITOR_CONTROL_TOKEN: controlToken,
+        XIANYU_MONITOR_STARTED_AT: startedAt,
         PLAYWRIGHT_BROWSERS_PATH: fs.existsSync(path.join(appDir, 'browsers')) ? path.join(appDir, 'browsers') : process.env.PLAYWRIGHT_BROWSERS_PATH || path.join(dataDir, 'browsers') },
     });
     fs.closeSync(out);
     await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
     child.unref();
-    const state = { app: 'XianyuMonitor', pid: child.pid, instanceId, controlToken, port, appDir, startedAt: new Date().toISOString() };
+    const state = { app: 'XianyuMonitor', pid: child.pid, instanceId, controlToken, port, appDir, startedAt };
     fs.writeFileSync(`${statePath}.tmp`, JSON.stringify(state, null, 2), { mode: 0o600 });
     try {
       fs.renameSync(`${statePath}.tmp`, statePath);
@@ -109,7 +122,7 @@ async function start() {
         if (process.argv.includes('--open')) openBrowser(port);
         return;
       }
-      try { process.kill(child.pid, 0); } catch { throw new Error(`Service exited. See ${path.join(dataDir, 'logs', 'service.log')}`); }
+      if (!isProcessAlive(child.pid)) throw new Error(`Service exited. See ${path.join(dataDir, 'logs', 'service.log')}`);
       await sleep(500);
     }
     throw new Error('Service health check timed out. Check logs; no unrelated process was terminated.');

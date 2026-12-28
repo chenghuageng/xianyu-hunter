@@ -16,19 +16,21 @@ import { UpdateManager } from './lib/updater.mjs';
 import { createLogger, redact } from './lib/logging.mjs';
 import { buildDailyReport, reportCsv, reportXlsx } from './lib/reports.mjs';
 
+const processStartedAt=process.env.XIANYU_MONITOR_STARTED_AT||new Date().toISOString();
 const version=JSON.parse(fs.readFileSync(path.join(projectDir,'package.json'),'utf8')).version;
 const port=Number(process.env.PORT||3000), host='127.0.0.1';
 if(!Number.isInteger(port)||port<1||port>65535)throw new Error('PORT 无效');
 const instanceId=process.env.XIANYU_MONITOR_INSTANCE_ID||randomUUID();
 const controlToken=process.env.XIANYU_MONITOR_CONTROL_TOKEN||randomBytes(32).toString('hex');
 const csrfToken=randomBytes(32).toString('hex');
+function isProcessAlive(pid){if(!Number.isInteger(pid)||pid<=0)return false;try{process.kill(pid,0);return true;}catch(error){return error?.code!=='ESRCH';}}
 fs.mkdirSync(dataDir,{recursive:true});
 const instanceLock=path.join(dataDir,'server.lock');
 try{fs.writeFileSync(instanceLock,JSON.stringify({pid:process.pid,instanceId}),{flag:'wx'});}
 catch(error){
+  if(error?.code!=='EEXIST')throw error;
   let old;try{old=JSON.parse(fs.readFileSync(instanceLock,'utf8'));}catch{}
-  let alive=false;if(old?.pid){try{process.kill(old.pid,0);alive=true;}catch{}}
-  if(alive)throw new Error('此数据目录已有后台服务，请使用原实例');
+  if(isProcessAlive(old?.pid))throw new Error('此数据目录已有后台服务，请使用原实例');
   fs.unlinkSync(instanceLock);
   fs.writeFileSync(instanceLock,JSON.stringify({pid:process.pid,instanceId}),{flag:'wx'});
 }
@@ -42,7 +44,9 @@ const migrationIssue=store.migrationError?'旧任务迁移失败，已暂停监�
 if(migrationIssue)logger.log('ERROR','migration:failed',{reason:migrationIssue});
 const app=express();app.disable('x-powered-by');
 const server=createServer(app);
-let maintenance=process.env.XIANYU_MONITOR_UPDATE_BOOT==='1', activeJobs=0, stopping=false, backupTimer;
+server.keepAliveTimeout=65000;
+server.headersTimeout=66000;
+let maintenance=process.env.XIANYU_MONITOR_UPDATE_BOOT==='1', activeJobs=0, stopping=false, shutdownPending=false, backupTimer;
 const isControl=req=>equalToken(req.headers['x-xianyu-control'],controlToken);
 function equalToken(left,right){if(typeof left!=='string')return false;const a=Buffer.from(left),b=Buffer.from(right);return a.length===b.length&&timingSafeEqual(a,b);}
 function validHost(req){return [host+':'+port,'localhost:'+port].includes(req.headers.host);}
@@ -57,7 +61,10 @@ function broadcast(event){
       const report=buildDailyReport(store),dir=path.join(dataDir,'reports');
       fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,report.day+'.csv'),reportCsv(report));
       fs.writeFileSync(path.join(dir,report.day+'.xlsx'),await reportXlsx(report));
-    }).catch(error=>logger.log('ERROR','report:failed',{error:error.message})).finally(()=>activeJobs--);
+    }).catch(error=>logger.log('ERROR','report:failed',{error:error.message})).finally(()=>{
+      activeJobs--;
+      maybeCompleteShutdown();
+    });
   }
 }
 const runner=new MonitorRunner(store,{onEvent:broadcast});
@@ -66,8 +73,9 @@ const manualRunner=new MonitorRunner(store,{adapter:{detail:async item=>item},me
 const scheduler=new MonitorScheduler(store,runner);
 function fail(res,error,status=400){logger.log(status>=500?'ERROR':'WARNING','api:error',{error:error.message});res.status(status).json({error:redact(error.message||String(error),[getConfig().apiKey,controlToken,csrfToken])});}
 const route=fn=>(req,res,next)=>Promise.resolve().then(()=>fn(req,res)).catch(next);
-const job=fn=>route(async(req,res)=>{activeJobs++;try{return await fn(req,res);}finally{activeJobs--;}});
+const job=fn=>route(async(req,res)=>{activeJobs++;try{return await fn(req,res);}finally{activeJobs--;maybeCompleteShutdown();}});
 function requireIdle(){if(runner.running||activeJobs>0)throw new Error('任务或数据操作进行中，请稍后再试');}
+function maybeCompleteShutdown(){if(shutdownPending&&!runner.running&&activeJobs===0&&!updater.busy)shutdown();}
 async function shutdown(){
   if(stopping)return;stopping=true;maintenance=true;scheduler.stop();clearInterval(backupTimer);
   for(const ws of wss.clients)ws.close();
@@ -76,8 +84,8 @@ async function shutdown(){
 }
 const updater=new UpdateManager({dataDir,projectDir,currentVersion:version,port,
   repository:()=>store.getSetting('update_repository',''),
-  prepareUpdate:async()=>{requireIdle();maintenance=true;scheduler.stop();try{return {databaseBackup:await store.backup({prefix:'pre-update',keep:20}),databaseFile:store.filename};}catch(e){maintenance=false;scheduler.start();throw e;}},
-  resume:()=>{maintenance=false;if(process.env.XIANYU_MONITOR_UPDATE_BOOT!=='1')scheduler.start();},shutdown});
+  prepareUpdate:async()=>{requireIdle();maintenance=true;scheduler.stop();try{return {databaseBackup:await store.backup({prefix:'pre-update',keep:20}),databaseFile:store.filename};}catch(e){if(!stopping&&!shutdownPending){maintenance=false;if(!migrationIssue)scheduler.start();}throw e;}},
+  resume:()=>{if(!stopping&&!shutdownPending){maintenance=false;if(process.env.XIANYU_MONITOR_UPDATE_BOOT!=='1'&&!migrationIssue)scheduler.start();}maybeCompleteShutdown();},shutdown});
 
 app.use((req,res,next)=>{
   res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');
@@ -165,9 +173,9 @@ async function analyzeSupplied(item,sellerDrafts=new Set()){
 }
 app.post('/api/monitor/products/:id/analyze',job(async(req,res)=>{
   const p=store.getProduct(Number(req.params.id));if(!p)return res.status(404).json({error:'商品不存在'});
-  if(['waiting_reply','has_invoice','has_order','no_proof','seller_refused','closed'].includes(p.status))throw new Error('该商品已跟进或关闭，请保留现有处理状态');
+  if(['contacting','contacted','seller_contacted','waiting_reply','has_invoice','has_order','no_proof','seller_refused','closed'].includes(p.status))throw new Error('该商品已跟进或关闭，请保留现有处理状态');
   store.setProductStatus(p.id,'pending_review');
-  res.json(await analyzeSupplied({id:p.platform_product_id,title:p.title,price:p.price,description:p.description,sellerId:p.seller_id,sellerName:p.seller_name,url:p.url,image:p.image,publishTime:p.publish_time,publishSource:p.publish_confidence==='verified'?'first_publish':undefined}));
+  res.json(await analyzeSupplied({id:p.platform_product_id,title:p.title,price:p.price,description:p.description,sellerId:p.seller_id,sellerName:p.seller_name,sellerLocation:p.seller_location||undefined,personalSeller:p.personal_seller===null||p.personal_seller===undefined?undefined:Boolean(p.personal_seller),url:p.url,image:p.image,publishTime:p.publish_time,publishSource:p.publish_confidence==='verified'?'first_publish':undefined}));
 }));
 app.post('/api/monitor/import',job(async(req,res)=>{
   const items=req.body.items;if(!Array.isArray(items)||!items.length||items.length>500)throw new Error('每次导入 1—500 个商品');
@@ -211,9 +219,15 @@ app.get('/api/monitor/logs',route((req,res)=>res.json(logger.read({...pagination
 app.get('/api/monitor/backups',(_req,res)=>res.json(store.listBackups()));
 app.post('/api/monitor/backups',job(async(_req,res)=>res.json({ok:true,filename:path.basename(await store.backup({prefix:'manual',keep:20}))})));
 app.post('/api/monitor/backups/restore',route(async(req,res)=>{
-  requireIdle();maintenance=true;scheduler.stop();
+  requireIdle();
+  if(updater.busy)throw new Error('升级进行中不能恢复备份');
+  activeJobs++;maintenance=true;scheduler.stop();
   try{await store.restoreBackup(req.body.name);logger.log('INFO','backup:restore',{});res.json({ok:true});}
-  finally{maintenance=false;if(!migrationIssue)scheduler.start();}
+  finally{
+    activeJobs--;
+    if(!stopping&&!shutdownPending){maintenance=false;if(!migrationIssue)scheduler.start();}
+    maybeCompleteShutdown();
+  }
 }));
 for(const format of ['csv','xlsx'])app.get('/api/monitor/report.'+format,route(async(req,res)=>{
   const report=buildDailyReport(store,{day:req.query.day});
@@ -226,12 +240,23 @@ app.get('/api/config',(_req,res)=>res.json(getSafeConfig()));
 app.post('/api/config',route((req,res)=>{
   const update={};for(const key of ['provider','apiKey','baseUrl','model','customModels'])if(req.body[key]!==undefined)update[key]=req.body[key];
   const previous=getConfig();
-  if(update.baseUrl && previous.baseUrl && new URL(previous.baseUrl).origin!==new URL(update.baseUrl).origin && !('apiKey' in update))update.apiKey='';
+  if('baseUrl' in update){
+    if(typeof update.baseUrl!=='string')throw new Error('API 地址无效');
+    if(update.baseUrl===''){
+      if(!('apiKey' in update))update.apiKey='';
+    }else{
+      let nextOrigin, prevOrigin;
+      try{nextOrigin=new URL(update.baseUrl).origin;}catch{throw new Error('API 地址无效');}
+      try{prevOrigin=previous.baseUrl?new URL(previous.baseUrl).origin:'';}catch{prevOrigin='';}
+      if(prevOrigin!==nextOrigin&&!('apiKey' in update))update.apiKey='';
+    }
+  }
   saveConfig(update);res.json({ok:true,config:getSafeConfig()});
 }));
 app.post('/api/config/test',job(async(_req,res)=>{
   const cfg=getConfig();if(!isConfigured())throw new Error('请先填写 API 密钥、服务地址和模型');
-  const response=await fetch(cfg.baseUrl.replace(/\/$/,'')+'/chat/completions',{method:'POST',headers:{Authorization:'Bearer '+cfg.apiKey,'Content-Type':'application/json'},body:JSON.stringify({model:cfg.model,messages:[{role:'user',content:'回复OK'}],max_tokens:10}),signal:AbortSignal.timeout(15000)});
+  const response=await fetch(cfg.baseUrl.replace(/\/$/,'')+'/chat/completions',{method:'POST',redirect:'error',headers:{Authorization:'Bearer '+cfg.apiKey,'Content-Type':'application/json'},body:JSON.stringify({model:cfg.model,messages:[{role:'user',content:'回复OK'}],max_tokens:10}),signal:AbortSignal.timeout(15000)});
+  await response.body?.cancel();
   res.json({ok:response.ok,status:response.status});
 }));
 app.get('/api/tasks',(_req,res)=>res.json(store.db.prepare('SELECT snapshot FROM legacy_tasks').all().map(row=>JSON.parse(row.snapshot))));
@@ -240,19 +265,44 @@ app.all('/api/tasks*',(req,res)=>res.status(410).json({error:'旧任务已归档
 app.get('/api/model',(_req,res)=>res.json({current:getCurrentModel(),models:getAvailableModels()}));
 app.post('/api/model',route((req,res)=>{if(typeof req.body.modelId!=='string'||!req.body.modelId.trim())throw new Error('模型名无效');setCurrentModel(req.body.modelId);res.json({ok:true,current:getCurrentModel()});}));
 app.get('/api/updates',(_req,res)=>res.json(updater.status()));
-app.put('/api/updates/repository',route((req,res)=>{if(typeof req.body.repository!=='string'||!/^[\w.-]+\/[\w.-]+$/.test(req.body.repository)||req.body.repository.toLowerCase()==='disrush/xianyu-hunter')throw new Error('请填写用户自己的 owner/repository');store.setSetting('update_repository',req.body.repository);res.json(updater.status());}));
+function validRepository(repo){
+  if(typeof repo!=='string'||!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))return false;
+  const [owner,name]=repo.split('/');
+  if(owner==='.'||owner==='..'||name==='.'||name==='..')return false;
+  return repo.toLowerCase()!=='disrush/xianyu-hunter';
+}
+app.put('/api/updates/repository',route((req,res)=>{if(!validRepository(req.body.repository))throw new Error('请填写用户自己的 owner/repository');store.setSetting('update_repository',req.body.repository);res.json(updater.status());}));
 app.post('/api/updates/check',route(async(_req,res)=>res.json(await updater.check())));
 app.post('/api/updates/apply',route(async(_req,res)=>res.json(await updater.apply())));
 app.use((error,_req,res,_next)=>fail(res,error.type==='entity.parse.failed'?new Error('请求体不是有效 JSON'):error,error.status||400));
 async function ensureBackup(){
   if(maintenance||activeJobs)return;const day=todayBounds().day;if(store.getSetting('last_daily_backup')===day)return;
-  activeJobs++;try{await store.backup({prefix:'daily',keep:7});store.setSetting('last_daily_backup',day);logger.log('INFO','backup:daily',{});}catch(e){logger.log('ERROR','backup:failed',{error:e.message});}finally{activeJobs--;}
+  activeJobs++;try{await store.backup({prefix:'daily',keep:7});store.setSetting('last_daily_backup',day);logger.log('INFO','backup:daily',{});}catch(e){logger.log('ERROR','backup:failed',{error:e.message});}finally{activeJobs--;maybeCompleteShutdown();}
 }
 function activate(){
   if(migrationIssue)return;
   scheduler.start();ensureBackup();if(!backupTimer)backupTimer=setInterval(ensureBackup,3600000).unref();
 }
+function writeServiceState(){
+  const statePath=path.join(dataDir,'service.json');
+  const tempPath=path.join(dataDir,`service.json.${process.pid}.tmp`);
+  const payload=JSON.stringify({app:'XianyuMonitor',pid:process.pid,instanceId,controlToken,port,appDir:projectDir,startedAt:processStartedAt});
+  fs.writeFileSync(tempPath,payload,{mode:0o600});
+  try{fs.renameSync(tempPath,statePath);}
+  catch(error){
+    try{fs.unlinkSync(tempPath);}catch{}
+    try{
+      const saved=JSON.parse(fs.readFileSync(statePath,'utf8'));
+      if(saved?.instanceId===instanceId&&saved.pid===process.pid&&saved.controlToken===controlToken)return;
+    }catch{}
+    fs.writeFileSync(statePath,payload,{mode:0o600});
+  }
+}
+function requestShutdown(){
+  if(runner.running||activeJobs>0||updater.busy){shutdownPending=true;maintenance=true;scheduler.stop();}
+  else shutdown();
+}
 server.on('error',error=>{logger.log('ERROR','server:error',{error:error.message});store.close();releaseLock();process.exitCode=1;});
-server.listen(port,host,()=>{fs.writeFileSync(path.join(dataDir,'service.json'),JSON.stringify({app:'XianyuMonitor',pid:process.pid,instanceId,controlToken,port,appDir:projectDir,startedAt:new Date().toISOString()}),{mode:0o600});logger.log('INFO','server:started',{port,version});console.log('闲鱼监测助手: http://'+host+':'+port);if(!maintenance)activate();});
-process.on('SIGINT',()=>{if(!runner.running)shutdown();});
-process.on('SIGTERM',()=>{if(!runner.running)shutdown();});
+server.listen(port,host,()=>{writeServiceState();logger.log('INFO','server:started',{port,version});console.log('闲鱼监测助手: http://'+host+':'+port);if(!maintenance)activate();});
+process.on('SIGINT',requestShutdown);
+process.on('SIGTERM',requestShutdown);

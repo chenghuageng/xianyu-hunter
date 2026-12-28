@@ -9,6 +9,9 @@ const runNames = {running:'运行中',completed:'已完成',interrupted:'中断�
 let providerPresets = [];
 let productRows = [];
 const offsets={products:0,sellers:0,contacts:0,replies:0,runs:0};
+const paginationControls={};
+let dialogSeq=0;
+let dialogAbort=null;
 const session=fetch('/api/session').then(r=>r.json());
 function safeUrl(value){try{const u=new URL(value);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password?u.href:null}catch{return null}}
 
@@ -53,7 +56,18 @@ async function dashboard() {
   const service=await api('/api/service/status');$('service-state').textContent=`后台服务：${service.issue|| (service.maintenance?'维护中':'运行中')} · v${service.version}`;
 }
 
+function updatePagination(view, rowCount) {
+  const ctrl=paginationControls[view];
+  if(!ctrl)return;
+  ctrl.label.textContent=`第 ${offsets[view]/50+1} 页`;
+  ctrl.prev.disabled=offsets[view]===0;
+  ctrl.next.disabled=rowCount<50;
+}
+
 async function showProduct(p) {
+  dialogAbort?.abort();
+  const seq=++dialogSeq;
+  dialogAbort=new AbortController();
   $('dialog-title').textContent=p.title || '商品详情';
   const result=analysisOf(p);
   const detail=[`商品 ID：${p.platform_product_id}`,`卖家 ID：${p.seller_id||'待核实'}`,`商品描述：${p.description||'无'}`,
@@ -63,12 +77,17 @@ async function showProduct(p) {
   if(result.reason) detail.push(`处理原因：${result.reason}`);
   detail.push(`询价草稿：\n${result.inquiryDraft||'尚无草稿'}`);
   $('dialog-content').textContent=detail.join('\n\n');
-  $('product-dialog').showModal();
-  try{const h=await api(`/api/monitor/products/${p.id}`);$('dialog-content').textContent+='\n\n'+historyText(h.contacts,h.replies)}catch(e){notice(e.message)}
+  if(!$('product-dialog').open)$('product-dialog').showModal();
+  try{
+    const h=await api(`/api/monitor/products/${p.id}`,{signal:dialogAbort.signal});
+    if(seq!==dialogSeq||!$('product-dialog').open)return;
+    $('dialog-content').textContent+='\n\n'+historyText(h.contacts,h.replies);
+  }catch(e){if(e.name!=='AbortError')notice(e.message)}
 }
 
 async function products() {
   productRows=await api(`/api/monitor/products?limit=50&offset=${offsets.products}`); clear('products-body');
+  updatePagination('products', productRows.length);
   for(const p of productRows) {
     const tr=document.createElement('tr');
     const first=td(tr,''); if(safeUrl(p.image)){const img=document.createElement('img');img.src=safeUrl(p.image);img.alt='商品图片';img.loading='lazy';first.append(img)}
@@ -89,7 +108,7 @@ async function products() {
     if(p.status!=='closed') actions.append(button('停止跟进',async()=>{
       try{await api(`/api/monitor/products/${p.id}/status`,{method:'POST',body:JSON.stringify({status:'closed'})});await products()}catch(e){notice(e.message)}
     }));
-    if(['waiting_reply','has_invoice','has_order'].includes(p.status)) actions.append(button('录入回复',async()=>{
+    if(['success','reserved','uncertain'].includes(p.contact_state)&&!['closed','rejected'].includes(p.status)) actions.append(button('录入回复',async()=>{
       const text=prompt('请粘贴卖家回复：');if(!text)return;
       try{const r=await api('/api/monitor/replies/manual',{method:'POST',body:JSON.stringify({productId:p.id,text})});notice(`回复已分类：${categoryNames[r.classification.category]}`,true);await products();await dashboard()}catch(e){notice(e.message)}
     }));
@@ -99,17 +118,22 @@ async function products() {
 
 async function simpleTable(url,bodyId,columns) {
   const view=bodyId.replace('-body','');const rows=await api(`${url}?limit=50&offset=${offsets[view]||0}`);clear(bodyId);
+  updatePagination(view, rows.length);
   for(const item of rows) {const tr=document.createElement('tr');for(const column of columns) td(tr,column(item));
     if(view==='sellers'){
       const cell=td(tr,'');
       cell.append(button('历史与备注',async()=>{
+        dialogAbort?.abort();
+        const seq=++dialogSeq;
+        dialogAbort=new AbortController();
         try{
-          const h=await api(`/api/monitor/sellers/${encodeURIComponent(item.seller_id)}`);
+          const h=await api(`/api/monitor/sellers/${encodeURIComponent(item.seller_id)}`,{signal:dialogAbort.signal});
+          if(seq!==dialogSeq)return;
           const items=h.products.map(p=>`${p.title||p.platform_product_id} · ${statusNames[p.status]||p.status}`);
           $('dialog-title').textContent='卖家历史';
           $('dialog-content').textContent=`卖家 ID：${item.seller_id}\n备注：${h.seller.notes||'未填写'}\n\n发现的商品\n${items.join('\n')||'暂无'}\n\n${historyText(h.contacts,h.replies)}`;
-          $('product-dialog').showModal();
-        }catch(e){notice(e.message)}
+          if(!$('product-dialog').open)$('product-dialog').showModal();
+        }catch(e){if(e.name!=='AbortError')notice(e.message)}
       }));
       cell.append(button('编辑备注',async()=>{const notes=prompt('卖家备注',item.notes||'');if(notes===null)return;try{await api(`/api/monitor/sellers/${encodeURIComponent(item.seller_id)}/notes`,{method:'PUT',body:JSON.stringify({notes})});await load('sellers')}catch(e){notice(e.message)}}));
     }
@@ -163,7 +187,7 @@ async function backups() {
   const files=await api('/api/monitor/backups');clear('backup-list');
   for(const file of files){const li=document.createElement('li');li.textContent=file;
     li.append(button('恢复',async()=>{if(!confirm(`确认从 ${file} 恢复数据库？当前数据库会先另行备份。`))return;
-      try{await api('/api/monitor/backups/restore',{method:'POST',body:JSON.stringify({name:file})});notice('数据库已恢复',true);await dashboard()}catch(e){notice(e.message)}
+      try{await api('/api/monitor/backups/restore',{method:'POST',body:JSON.stringify({name:file})});for(const key of Object.keys(offsets))offsets[key]=0;notice('数据库已恢复',true);await backups();await dashboard()}catch(e){notice(e.message)}
     }));$('backup-list').append(li)}
 }
 
@@ -196,13 +220,16 @@ for(const b of document.querySelectorAll('nav button')) b.addEventListener('clic
   b.classList.add('active');$(b.dataset.view).classList.add('active');load(b.dataset.view);
 });
 $('run-now').addEventListener('click',async()=>{notice('任务运行中…',true);try{const r=await api('/api/monitor/run',{method:'POST'});notice(r.status==='inactive_node'?'本机未启用主运行节点，此次未执行':r.status==='already_running'?'已有监测任务运行中':`运行完成：发现 ${r.stats.found} 件`,true)}catch(e){notice(e.message)}await dashboard()});
-$('settings-form').addEventListener('submit',async e=>{e.preventDefault();const s={keywords:lines($('keywords').value),schedule:lines($('schedule').value),priceMin:$('price-min').value?Number($('price-min').value):null,priceMax:$('price-max').value?Number($('price-max').value):null,publishWithinHours:$('publish-within-hours').valueAsNumber||null,region:$('region').value,maxPages:Number($('max-pages').value),maxProducts:Number($('max-products').value),includeKeywords:lines($('include-keywords').value),excludeKeywords:lines($('exclude-keywords').value),personalSeller:$('personal-seller').checked,paused:$('paused').checked,primaryNode:$('primary-node').checked};try{await api('/api/monitor/settings',{method:'PUT',body:JSON.stringify(s)});notice('设置已保存',true)}catch(err){notice(err.message)}});
+$('settings-form').addEventListener('submit',async e=>{e.preventDefault();const s={keywords:lines($('keywords').value),schedule:lines($('schedule').value),priceMin:$('price-min').value?Number($('price-min').value):null,priceMax:$('price-max').value?Number($('price-max').value):null,publishWithinHours:$('publish-within-hours').valueAsNumber||null,region:$('region').value.trim(),maxPages:Number($('max-pages').value),maxProducts:Number($('max-products').value),includeKeywords:lines($('include-keywords').value),excludeKeywords:lines($('exclude-keywords').value),personalSeller:$('personal-seller').checked,paused:$('paused').checked,primaryNode:$('primary-node').checked};try{await api('/api/monitor/settings',{method:'PUT',body:JSON.stringify(s)});notice('设置已保存',true)}catch(err){notice(err.message)}});
 $('ai-form').addEventListener('submit',async e=>{e.preventDefault();const s={provider:$('provider').value,model:$('model').value,baseUrl:$('base-url').value};if($('api-key').value)s.apiKey=$('api-key').value;try{await api('/api/config',{method:'POST',body:JSON.stringify(s)});notice('AI 设置已保存',true);await settings()}catch(err){notice(err.message)}});
+$('ai-test').addEventListener('click',async()=>{notice('正在测试 AI 连接…',true);try{const r=await api('/api/config/test',{method:'POST'});notice(r.ok?`AI 连接正常（HTTP ${r.status}）`:`AI 服务返回异常（HTTP ${r.status}）`,r.ok)}catch(err){notice(err.message)}});
+$('ai-clear-key').addEventListener('click',async()=>{if(!confirm('确认清除本机已保存的 AI API Key？'))return;try{await api('/api/config',{method:'POST',body:JSON.stringify({apiKey:''})});notice('已清除 API Key',true);await settings()}catch(err){notice(err.message)}});
 $('backup-now').addEventListener('click',async()=>{try{await api('/api/monitor/backups',{method:'POST'});notice('备份已创建',true);await backups()}catch(e){notice(e.message)}});
 $('dialog-close').addEventListener('click',()=>$('product-dialog').close());
+$('product-dialog').addEventListener('close',()=>{dialogSeq++;dialogAbort?.abort();dialogAbort=null;});
 api('/api/capabilities').then(c=>{$('capability').textContent=`搜索：${capabilityNames[c.search]} · 消息：${capabilityNames[c.message]} · 回复：${capabilityNames[c.reply]} · ${c.testMode?'测试模式':'本地模式'}`}).catch(e=>notice(e.message));
 async function updates(){const u=await api('/api/updates');$('version').textContent=`当前版本：v${u.currentVersion}`;$('update-repository').value=u.repository||'';$('update-info').textContent=u.latest?`最新版本：${u.latest.version}\n发布日期：${stamp(u.latest.publishedAt)}\n${u.latest.notes||''}`:'尚未检查新版本';if(u.lastJob)$('update-info').textContent+='\n上次更新：'+JSON.stringify(u.lastJob);$('update-apply').disabled=!u.latest?.available||u.busy||!u.portable||u.blockedWindow;}
-for(const view of Object.keys(offsets)){const controls=document.createElement('div');controls.className='pagination';const label=document.createElement('span');label.textContent='第 1 页';controls.append(button('上一页',()=>{offsets[view]=Math.max(0,offsets[view]-50);label.textContent=`第 ${offsets[view]/50+1} 页`;load(view)}),label,button('下一页',()=>{offsets[view]+=50;label.textContent=`第 ${offsets[view]/50+1} 页`;load(view)}));$(view).append(controls);}
+for(const view of Object.keys(offsets)){const controls=document.createElement('div');controls.className='pagination';const label=document.createElement('span');label.textContent='第 1 页';const prev=button('上一页',()=>{offsets[view]=Math.max(0,offsets[view]-50);load(view)});prev.disabled=true;const next=button('下一页',()=>{offsets[view]+=50;load(view)});paginationControls[view]={prev,next,label};controls.append(prev,label,next);(view==='runs'?$('runs-pagination'):$(view)).append(controls);}
 $('import-submit').addEventListener('click',async()=>{try{const items=JSON.parse($('import-items').value);const r=await api('/api/monitor/import',{method:'POST',body:JSON.stringify({items})});notice(`导入 ${r.count} 件，新增 ${r.created} 件`,true);await products()}catch(e){notice(e.message)}});
 $('update-save').addEventListener('click',async()=>{try{await api('/api/updates/repository',{method:'PUT',body:JSON.stringify({repository:$('update-repository').value.trim()})});notice('更新仓库已保存',true);await updates()}catch(e){notice(e.message)}});
 $('update-check').addEventListener('click',async()=>{try{await api('/api/updates/check',{method:'POST'});await updates()}catch(e){notice(e.message)}});

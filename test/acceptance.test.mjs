@@ -719,3 +719,234 @@ test('跨日不重启的演示任务使用每轮自己的北京时间日期', as
     assert.equal(store.getProductByPlatformId('fixture-phone-'+date).status,'has_invoice');
   }
 });
+
+test('审计回归: 明确发送失败保留 pending_contact 与询价草稿，不覆写为 error', async t => {
+  const { store } = fixture(t);
+  const item = phone();
+  const failAdapter = { send: async () => ({ success: false, definiteFailure: true, reason: '模拟明确失败' }) };
+  const result = await runner(store, [item], failAdapter).run({ at, ai: false });
+  assert.equal(result.status, 'error');
+  const saved = store.getProductByPlatformId(item.id);
+  assert.equal(saved.status, 'pending_contact');
+  assert.ok(JSON.parse(saved.ai_result).inquiryDraft, '明确失败后仍须保留询价草稿');
+});
+
+test('审计回归: 仅个人闲置明确排除商家(false)，未知身份才待核实', async t => {
+  const { store } = fixture(t);
+  saveMonitorSettings(store, { keywords: ['小米 12S Pro'], personalSeller: true });
+  const merchant = phone({ personalSeller: false });
+  const unknown = phone({ personalSeller: undefined });
+  const personal = phone({ personalSeller: true });
+  const run = new MonitorRunner(store, { adapter: new FixtureSearchAdapter({ items: [merchant, unknown, personal] }) });
+  await run.run({ at, ai: false });
+  assert.equal(store.getProductByPlatformId(merchant.id).status, 'rejected');
+  assert.equal(store.getProductByPlatformId(unknown.id).status, 'pending_review');
+  assert.equal(store.getProductByPlatformId(personal.id).status, 'pending_contact');
+});
+
+test('审计回归: 筛选规则支持连写容量与常见赠品/护膜/换电池描述，且自定义词匹配详情不区分大小写', async t => {
+  for (const title of [
+    '小米12S Pro256G 自用原装手机',
+    '小米12spro12+256 闲置自用',
+    '小米 12S Pro 12+256 自用 送手机壳和钢化膜',
+    '小米 12S Pro 自用 一直贴钢化膜戴手机壳',
+    '小米 12S Pro 自用 刚换官方原装电池',
+  ]) {
+    assert.equal(localRule(phone({ title }), { detail: true }).decision, 'pass', title);
+  }
+  assert.equal(localRule(phone({ title: '小米12Pro256G 自用手机' })).decision, 'reject');
+
+  const { store } = fixture(t);
+  saveMonitorSettings(store, { keywords: ['12S Pro'], includeKeywords: ['jd'], excludeKeywords: ['碎屏'] });
+  const good = phone({ description: '自用整机出售，JD官方购买。' });
+  const broken = phone({ description: '自用整机出售，JD购买，轻微碎屏。' });
+  const run = new MonitorRunner(store, { adapter: new FixtureSearchAdapter({ items: [good, broken] }) });
+  await run.run({ at, ai: false });
+  assert.equal(store.getProductByPlatformId(good.id).status, 'pending_contact');
+  assert.equal(store.getProductByPlatformId(broken.id).status, 'rejected');
+});
+
+test('审计回归: 回复规则覆盖小米商城/苏宁/原装电子发票与局部拒绝，且非 F 结果不浪费 AI 调用', async () => {
+  const { analyzeReply } = await import('../lib/reply.mjs');
+  for (const [text, category, inv, ord, shot, channel] of [
+    ['没有发票，只有小米商城订单', 'B', false, true, null, '小米商城'],
+    ['发票丢了，有苏宁订单记录', 'B', false, true, null, '苏宁'],
+    ['有原装电子发票', 'A', true, null, null, ''],
+    ['不提供发票，但可以提供京东订单截图', 'B', null, true, true, '京东'],
+    ['我有发票，但不提供', 'G', true, null, null, ''],
+  ]) {
+    const c = classifyReply(text);
+    assert.deepEqual([c.category, c.hasInvoice, c.hasOrder, c.hasOrderScreenshot, c.purchaseChannel],
+      [category, inv, ord, shot, channel], text);
+  }
+  saveConfig({ apiKey: 'test-only-not-a-secret', baseUrl: 'http://127.0.0.1:1', model: 'fixture-model' });
+  const fetchMock = mock.method(globalThis, 'fetch', async () => { throw new Error('should not call AI for rule-matched reply'); });
+  try {
+    const res = await analyzeReply('京东买的，有发票。', { ai: true });
+    assert.equal(res.category, 'A');
+    assert.equal(fetchMock.mock.callCount(), 0);
+  } finally {
+    fetchMock.mock.restore();
+    saveConfig({ apiKey: '', baseUrl: '', model: '' });
+  }
+});
+
+test('审计回归: upsertProduct 不清空已有链接、非法回复时间不中断后续回复、日志支持 offset 分页', async t => {
+  const { store, directory } = fixture(t);
+  const item = phone({ url: 'https://www.goofish.com/item?id=keep-url' });
+  const created = store.upsertProduct(item, at).product;
+  store.upsertProduct({ id: item.id, title: '', url: '', sellerId: item.sellerId }, at);
+  const updated = store.getProduct(created.id);
+  assert.equal(updated.url, item.url);
+  assert.equal(updated.title, item.title);
+
+  await sendFirstInquiry(store, sentAdapter(), updated);
+  const adapter = new FixtureSearchAdapter({
+    replies: [
+      { id: 'bad-time', sellerId: item.sellerId, productId: item.id, text: '有发票', replyTime: 'not-a-date' },
+      { id: 'good-time', sellerId: item.sellerId, productId: item.id, text: '京东买的，有发票。', replyTime: at.toISOString() },
+    ],
+  });
+  const res = await runner(store, [], null, { adapter }).run({ at, ai: false });
+  assert.equal(res.stats.errors, 1);
+  assert.equal(store.listReplies().length, 1);
+  assert.equal(store.getProduct(created.id).status, 'has_invoice');
+
+  const { createLogger } = await import('../lib/logging.mjs');
+  const logger = createLogger(directory);
+  for (let i = 1; i <= 5; i++) logger.log('INFO', `evt-${i}`, { i });
+  assert.deepEqual(logger.read({ limit: 2, offset: 0 }).map(x => x.event), ['evt-5', 'evt-4']);
+  assert.deepEqual(logger.read({ limit: 2, offset: 2 }).map(x => x.event), ['evt-3', 'evt-2']);
+});
+
+test('审计回归: 日报拒绝非法日历日期、历史排除数按截点统计、restoreBackup 清理残留 WAL 文件、setCurrentModel 失败不污染内存', async t => {
+  const { store, filename } = fixture(t);
+  const { buildDailyReport } = await import('../lib/reports.mjs');
+  for (const bad of ['2026-02-31', '2026-99-99']) {
+    assert.throws(() => buildDailyReport(store, { day: bad }), /日期无效/);
+  }
+  const p = store.upsertProduct(phone(), at).product;
+  const day1Seen = new Date('2026-11-05T07:00:00+08:00').toISOString();
+  const day1Reject = new Date('2026-11-05T07:05:00+08:00').toISOString();
+  const day2Change = new Date('2026-11-06T07:05:00+08:00').toISOString();
+  store.db.prepare('UPDATE products SET first_seen_time=?, updated_at=? WHERE id=?').run(day1Seen, day1Reject, p.id);
+  store.db.prepare('DELETE FROM status_events WHERE product_id=?').run(p.id);
+  store.db.prepare('INSERT INTO status_events(product_id,status,stamp) VALUES(?,?,?)').run(p.id, 'rejected', day1Reject);
+  store.db.prepare("UPDATE products SET status='pending_contact', updated_at=? WHERE id=?").run(day2Change, p.id);
+  assert.equal(buildDailyReport(store, { day: '2026-11-05' }).summary.rejected, 1);
+
+  const backup = await store.backup({ prefix: 'wal-test', keep: 5 });
+  fs.writeFileSync(`${filename}-wal`, 'stale-wal-garbage');
+  await store.restoreBackup(path.basename(backup));
+  assert.equal(store.db.prepare('PRAGMA integrity_check').get().integrity_check, 'ok');
+
+  const { getCurrentModel, setCurrentModel } = await import('../lib/config.mjs');
+  saveConfig({ model: 'valid-model' });
+  assert.throws(() => setCurrentModel('x'.repeat(5000)));
+  assert.equal(getCurrentModel(), 'valid-model');
+  saveConfig({ model: '' });
+});
+
+test('二轮复查回归: 个人免责声明/原装配件/磁吸壳不误杀，跨品牌与数字前缀不误放行', () => {
+  for (const title of [
+    '小米 12S Pro 自用手机 已退出小米账号',
+    '小米 12S Pro 自用 无账号锁 非租机 回收党勿扰',
+    '小米 12S Pro 12+256 自用 原装屏幕',
+    '小米 12S Pro 12+256 自用 原装电池',
+    '小米 12S Pro 自用 换了新电池',
+    '小米 12S Pro 自用 全套原装配件',
+    '小米 12S Pro 自用 送磁吸手机壳',
+  ]) {
+    assert.equal(localRule(phone({ title }), { detail: true }).decision, 'pass', title);
+  }
+  assert.equal(localRule(phone({ title: '红米 Note 12S Pro 自用手机' }), { detail: true }).decision, 'reject');
+  assert.notEqual(localRule(phone({ title: '512spro 自用手机' }), { detail: true }).decision, 'pass');
+});
+
+test('二轮复查回归: 回复局部拒绝/反悔/否定拒绝及“的”字渠道句式分类正确', () => {
+  for (const [text, category, inv, ord, shot, channel] of [
+    ['不提供发票，只有京东订单记录', 'B', null, true, null, '京东'],
+    ['发票不方便提供，京东订单还在', 'B', null, true, null, '京东'],
+    ['发票不给看，有京东订单截图', 'B', null, true, true, '京东'],
+    ['之前说可以提供发票，现在不提供了', 'G', true, null, null, ''],
+    ['本来可以提供订单截图，但不提供了', 'G', null, true, true, ''],
+    ['不是不提供，我晚点找找', 'E', null, null, null, ''],
+    ['有京东的发票', 'A', true, null, null, '京东'],
+    ['有京东的订单', 'B', null, true, null, '京东'],
+    ['有小米商城的订单记录', 'B', null, true, null, '小米商城'],
+    ['有天猫发票', 'A', true, null, null, '天猫'],
+    ['有拼多多发票', 'A', true, null, null, '拼多多'],
+    ['有官网发票', 'A', true, null, null, ''],
+    ['有线下门店发票', 'A', true, null, null, '线下门店'],
+    ['天猫买的，有订单记录', 'B', null, true, null, '天猫'],
+  ]) {
+    const c = classifyReply(text);
+    assert.deepEqual([c.category, c.hasInvoice, c.hasOrder, c.hasOrderScreenshot, c.purchaseChannel],
+      [category, inv, ord, shot, channel], text);
+  }
+});
+
+test('二轮复查回归: 详情空字段不覆写内存标题、明确不符早于待核实、错误日志保留原因、设置自动 trim', async t => {
+  const { store, directory } = fixture(t);
+  const { createLogger } = await import('../lib/logging.mjs');
+  const savedSettings = saveMonitorSettings(store, {
+    keywords: [' 小米 12S Pro '], includeKeywords: [' 京东 '], excludeKeywords: [' 碎屏 '], region: ' 北京 ', personalSeller: true, priceMax: 2000,
+  });
+  assert.deepEqual(savedSettings.keywords, ['小米 12S Pro']);
+  assert.deepEqual(savedSettings.includeKeywords, ['京东']);
+  assert.equal(savedSettings.region, '北京');
+
+  const okItem = phone({ sellerLocation: '北京', personalSeller: true });
+  const wrongRegion = phone({ sellerLocation: '上海', personalSeller: undefined });
+  const overBudget = phone({ sellerLocation: '北京', personalSeller: undefined, price: 9999 });
+  const errItem = phone({ sellerLocation: '北京', personalSeller: true });
+  const logger = createLogger(directory);
+  const adapter = {
+    capabilities: { search: 'test', message: 'test', reply: 'test' },
+    search: async () => [okItem, wrongRegion, overBudget, errItem],
+    detail: async item => {
+      if (item.id === okItem.id) return { title: '' };
+      if (item.id === errItem.id) throw new Error('detail fetch exploded');
+      return item;
+    },
+    readReplies: async () => [],
+  };
+  const run = new MonitorRunner(store, {
+    adapter, messageAdapter: null,
+    onEvent: evt => logger.log(evt.event.includes('error') ? 'ERROR' : 'INFO', evt.event, evt.data || {}),
+  });
+  await run.run({ at, ai: false });
+  assert.equal(store.getProductByPlatformId(okItem.id).status, 'pending_contact');
+  assert.equal(store.getProductByPlatformId(wrongRegion.id).status, 'rejected');
+  assert.equal(store.getProductByPlatformId(overBudget.id).status, 'rejected');
+  const errLogs = logger.read({ level: 'ERROR' }).filter(l => l.event === 'monitor:error');
+  assert.ok(errLogs.some(l => l.details.error === 'detail fetch exploded'));
+});
+
+test('二轮复查回归: 后续 C 回复不降级 A 状态、restoreBackup 回填空 seller_id、addReply 统一去重类型、跨零点补跑窗口', async t => {
+  const { store } = fixture(t);
+  const item = phone({ sellerId: '12345' });
+  const p = store.upsertProduct(item, at).product;
+  await sendFirstInquiry(store, sentAdapter(), p);
+  store.addReply({ sellerId: '12345', productId: p.id, text: '京东买的，有发票。', replyTime: '2026-11-05T07:00:00+08:00', classification: classifyReply('京东买的，有发票。') });
+  store.addReply({ sellerId: 12345, productId: p.id, text: '京东买的，有发票。', replyTime: '2026-11-05T07:00:00+08:00', classification: classifyReply('京东买的，有发票。') });
+  assert.equal(store.listReplies().length, 1);
+  store.addReply({ sellerId: '12345', productId: p.id, text: '还有付款记录。', replyTime: '2026-11-05T07:05:00+08:00', classification: classifyReply('还有付款记录。') });
+  assert.equal(store.getProduct(p.id).status, 'has_invoice');
+
+  // Product had null seller_id when backup was taken, then got seller_id and was contacted.
+  const pNull = store.upsertProduct({ ...phone(), sellerId: null }, at).product;
+  const bak = await store.backup({ prefix: 'null-seller-bak', keep: 5 });
+  const pFilled = store.upsertProduct({ id: pNull.platform_product_id, title: pNull.title, sellerId: 'filled-seller', sellerName: '补全卖家' }, at).product;
+  await sendFirstInquiry(store, sentAdapter(), pFilled);
+  await store.restoreBackup(path.basename(bak));
+  const restored = store.getProductByPlatformId(pNull.platform_product_id);
+  assert.equal(restored.seller_id, 'filled-seller');
+  assert.equal(restored.status, 'waiting_reply');
+
+  // Scheduler catches up a 23:45 schedule across midnight at 00:15 next day.
+  saveMonitorSettings(store, { schedule: ['23:45'], paused: false, primaryNode: true });
+  const scheduler = new MonitorScheduler(store, runner(store, []), { clock: () => new Date('2026-11-06T00:15:00+08:00') });
+  await scheduler.tick();
+  assert.ok(store.listRuns().some(r => r.scheduled_time === '2026-11-05T23:45:00+08:00'));
+});

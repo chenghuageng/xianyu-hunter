@@ -1,11 +1,14 @@
 param([Parameter(Mandatory=$true)][string]$PlanPath)
 $ErrorActionPreference = 'Stop'
-$plan = Get-Content -LiteralPath $PlanPath -Raw | ConvertFrom-Json
+$plan = Get-Content -LiteralPath $PlanPath -Raw -Encoding UTF8 | ConvertFrom-Json
 $jobDir = [IO.Path]::GetFullPath((Split-Path -Parent $PlanPath))
 $installDir = [IO.Path]::GetFullPath($plan.installDir)
 $dataDir = [IO.Path]::GetFullPath($plan.dataDir)
 $previousDir = $installDir + '.previous-' + $plan.id
 $failedDir = $installDir + '.failed-' + $plan.id
+$extractDir = $null
+$preUpdateState = $null
+$preUpdateInstanceId = $null
 $movedOld = $false
 $startedCandidate = $false
 $step = 'validate plan'
@@ -36,21 +39,23 @@ function MoveApplication([string]$Source, [string]$Destination) {
 }
 function State {
   $stateFile = Join-Path $dataDir 'service.json'
-  if (Test-Path -LiteralPath $stateFile) { return Get-Content -LiteralPath $stateFile -Raw | ConvertFrom-Json }
+  if (Test-Path -LiteralPath $stateFile) { return Get-Content -LiteralPath $stateFile -Raw -Encoding UTF8 | ConvertFrom-Json }
   return $null
 }
 function OwnedCandidateProcess($StateValue) {
   $candidateProcess = Get-Process -Id $StateValue.pid -ErrorAction SilentlyContinue
   if (-not $candidateProcess) { return $null }
+  if ([string]::IsNullOrEmpty($candidateProcess.Path)) { throw 'Candidate PID executable path is unavailable.' }
   $expectedExe = Join-Path $installDir 'runtime\node.exe'
   if ([IO.Path]::GetFullPath($candidateProcess.Path) -ne [IO.Path]::GetFullPath($expectedExe)) { throw 'Candidate PID no longer belongs to this installation.' }
   $recordedStart = [DateTime]::Parse($StateValue.startedAt).ToUniversalTime()
-  if ([Math]::Abs(($candidateProcess.StartTime.ToUniversalTime() - $recordedStart).TotalSeconds) -gt 10) { throw 'Candidate PID start time changed; refusing to terminate it.' }
+  if ([Math]::Abs(($candidateProcess.StartTime.ToUniversalTime() - $recordedStart).TotalSeconds) -gt 60) { throw 'Candidate PID start time changed; refusing to terminate it.' }
   return $candidateProcess
 }
 function StopCandidate {
   $state = State
   if (-not $state -or $state.app -ne 'XianyuMonitor' -or [IO.Path]::GetFullPath($state.appDir) -ne $installDir) { return }
+  if ($preUpdateInstanceId -and $state.instanceId -eq $preUpdateInstanceId) { return }
   $process = OwnedCandidateProcess $state
   if (-not $process) { return }
   $expectedExe = Join-Path $installDir 'runtime\node.exe'
@@ -85,9 +90,14 @@ function StartInstalled([bool]$Candidate) {
   $info.RedirectStandardError = $true
   $launch = [Diagnostics.Process]::Start($info)
   try {
-    if (-not $launch.WaitForExit(45000)) { throw 'Service launcher timed out.' }
-    [IO.File]::WriteAllText((Join-Path $jobDir 'launch.log'), $launch.StandardOutput.ReadToEnd())
-    [IO.File]::WriteAllText((Join-Path $jobDir 'launch-error.log'), $launch.StandardError.ReadToEnd())
+    $stdoutTask = $launch.StandardOutput.ReadToEndAsync()
+    $stderrTask = $launch.StandardError.ReadToEndAsync()
+    if (-not $launch.WaitForExit(45000)) {
+      try { $launch.Kill() } catch {}
+      throw 'Service launcher timed out.'
+    }
+    [IO.File]::WriteAllText((Join-Path $jobDir 'launch.log'), $stdoutTask.GetAwaiter().GetResult())
+    [IO.File]::WriteAllText((Join-Path $jobDir 'launch-error.log'), $stderrTask.GetAwaiter().GetResult())
     if ($launch.ExitCode -ne 0) { throw 'Service launcher failed. Inspect update job launch.log.' }
   } finally { $launch.Dispose() }
   $state = State
@@ -101,7 +111,7 @@ try {
   if (-not (Within (Join-Path $dataDir 'updates') $jobDir) -or (Within $installDir $dataDir)) { throw 'Unsafe update/data directory layout.' }
   if (-not (Within $jobDir $plan.archive) -or -not (Within $jobDir $plan.databaseSnapshot) -or -not (Within $dataDir $plan.databaseFile)) { throw 'Unsafe update file path.' }
   if ((Split-Path -Parent $previousDir) -ne (Split-Path -Parent $installDir) -or (Split-Path -Parent $failedDir) -ne (Split-Path -Parent $installDir)) { throw 'Rollback target escaped installation parent.' }
-  $installed = Get-Content -LiteralPath (Join-Path $installDir '.portable-install.json') -Raw | ConvertFrom-Json
+  $installed = Get-Content -LiteralPath (Join-Path $installDir '.portable-install.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($installed.app -ne 'XianyuMonitor' -or $installed.version -ne $plan.oldVersion) { throw 'Installed portable marker changed.' }
   $hasher = [Security.Cryptography.SHA256]::Create()
   $stream = [IO.File]::OpenRead($plan.archive)
@@ -130,8 +140,8 @@ try {
   if ($roots.Count -ne 1) { throw 'Archive must contain exactly one application directory.' }
   $candidate = $roots[0].FullName
   if (-not (Within $extractDir $candidate)) { throw 'Candidate escaped extraction directory.' }
-  $manifest = Get-Content -LiteralPath (Join-Path $candidate '.portable-install.json') -Raw | ConvertFrom-Json
-  $package = Get-Content -LiteralPath (Join-Path $candidate 'package.json') -Raw | ConvertFrom-Json
+  $manifest = Get-Content -LiteralPath (Join-Path $candidate '.portable-install.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+  $package = Get-Content -LiteralPath (Join-Path $candidate 'package.json') -Raw -Encoding UTF8 | ConvertFrom-Json
   if ($manifest.app -ne 'XianyuMonitor' -or $manifest.version -ne $plan.version -or $package.version -ne $plan.version -or $manifest.arch -ne $plan.arch) { throw 'Candidate version or architecture does not match release.' }
   foreach ($required in @('runtime\node.exe','server.mjs','scripts\service.mjs')) {
     if (-not (Test-Path -LiteralPath (Join-Path $candidate $required))) { throw ('Candidate is missing ' + $required) }
@@ -140,12 +150,15 @@ try {
   if ($plan.waitForHandoff) {
     $approval = Join-Path $jobDir 'handoff'
     for ($i=0; $i -lt 150 -and -not (Test-Path -LiteralPath $approval); $i++) { Start-Sleep -Milliseconds 100 }
-    if (-not (Test-Path -LiteralPath $approval) -or (Get-Content -LiteralPath $approval -Raw) -ne $plan.id) { throw 'Original service did not authorize the version switch.' }
+    if (-not (Test-Path -LiteralPath $approval) -or (Get-Content -LiteralPath $approval -Raw -Encoding UTF8) -ne $plan.id) { throw 'Original service did not authorize the version switch.' }
   }
   if ($plan.parentPid -gt 0) {
     $oldProcess = Get-Process -Id $plan.parentPid -ErrorAction SilentlyContinue
-    if ($oldProcess) { Wait-Process -Id $plan.parentPid -Timeout 60 }
+    if ($oldProcess) { Wait-Process -Id $plan.parentPid -Timeout 60 -ErrorAction SilentlyContinue }
+    if (Get-Process -Id $plan.parentPid -ErrorAction SilentlyContinue) { throw 'Original service did not exit within timeout.' }
   }
+  $preUpdateState = State
+  if ($preUpdateState -and $preUpdateState.instanceId) { $preUpdateInstanceId = $preUpdateState.instanceId }
   # Every recursive move has an absolute checked target inside the installation parent or update job.
   $step = 'move old application'
   MoveApplication $installDir $previousDir
@@ -172,6 +185,9 @@ try {
   try {
     if ($startedCandidate) { StopCandidate }
     if ($movedOld) {
+      if ($extractDir -and (Test-Path -LiteralPath $extractDir) -and (Split-Path -Parent $extractDir) -eq (Split-Path -Parent $installDir)) {
+        try { [IO.Directory]::Delete($extractDir, $true) } catch {}
+      }
       if (Test-Path -LiteralPath $installDir) { MoveApplication $installDir $failedDir }
       MoveApplication $previousDir $installDir
       foreach ($suffix in @('-wal','-shm')) {
@@ -186,6 +202,9 @@ try {
       StartInstalled $false
       Result 'rolled_back' ('Upgrade failed; old version and data restored: ' + $failure)
     } else {
+      if ($extractDir -and (Test-Path -LiteralPath $extractDir) -and (Split-Path -Parent $extractDir) -eq (Split-Path -Parent $installDir)) {
+        try { [IO.Directory]::Delete($extractDir, $true) } catch {}
+      }
       Result 'failed' $failure
       # Original service may already have exited while the archive was being validated.
       if (-not (Get-Process -Id $plan.parentPid -ErrorAction SilentlyContinue)) { StartInstalled $false }

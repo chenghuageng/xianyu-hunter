@@ -1,6 +1,7 @@
 @echo off
+chcp 65001 >nul
 setlocal
-cd /d "%~dp0.."
+pushd "%~dp0.."
 set "TEST_MODE=true"
 set "PRODUCTION_MODE=false"
 set "TEST_FIXTURE_PATH="
@@ -11,4 +12,7 @@ if exist "runtime\node.exe" (
 ) else (
     node "scripts\service.mjs" start --open
 )
-if errorlevel 1 pause
+set "EXIT_CODE=%errorlevel%"
+if not "%EXIT_CODE%"=="0" pause
+popd
+exit /b %EXIT_CODE%
