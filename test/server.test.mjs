@@ -12,6 +12,7 @@ import ExcelJS from 'exceljs';
 import {chromium} from 'playwright';
 import WebSocket from 'ws';
 import {createLogger} from '../lib/logging.mjs';
+import {VERSION} from '../lib/version.mjs';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const data=fs.mkdtempSync(path.join(os.tmpdir(),'xianyu-http-test-'));
@@ -237,7 +238,7 @@ test('Browser: monitor opens, settings persist, product and reply details render
     await page.getByText('飞书提醒设置已保存', { exact: true }).waitFor();
     assert.equal((await json('/api/notify/settings')).events.dailySummary, true);
     await page.locator('[data-view=replies]').click();await page.locator('#replies-body').getByText('有原始发票',{exact:true}).waitFor();
-    await page.locator('[data-view=updates]').click();await page.getByText('当前版本：v1.0.0',{exact:true}).waitFor();
+    await page.locator('[data-view=updates]').click();await page.getByText(`当前版本：v${VERSION}`,{exact:true}).waitFor();
     await page.locator('[data-view=sellers]').click();
     await page.getByText('登记以前联系过的卖家',{exact:true}).click();
     await page.locator('#historical-seller-ids').fill('ui-history-id');
