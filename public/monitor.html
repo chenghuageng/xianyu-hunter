@@ -8,8 +8,8 @@
 </head>
 <body>
   <header>
-    <div><h1>闲鱼小米 12S Pro 监测助手</h1><p>本机监测中心 · 北京时间</p></div>
-    <div id="capability" class="capability">正在检查平台能力…</div>
+    <div><h1>闲鱼小米 12S Pro 监测助手</h1><p>监测中心 · 北京时间</p></div>
+    <div class="header-right"><div id="capability" class="capability">正在检查平台能力…</div><button id="auth-logout" type="button" hidden>退出登录</button></div>
   </header>
   <nav id="navigation">
     <button data-view="dashboard" class="active">概览</button>
@@ -66,20 +66,50 @@
         <p class="note">同一闲鱼账号只在一台电脑启用主运行节点。此开关不会同步其他电脑的状态。</p>
         <div><button type="submit">保存监测设置</button></div>
       </form>
-      <h2>AI 设置</h2>
+      <h2 id="ai-heading">AI 设置</h2>
       <p class="note">AI 不可用时仍会执行基础规则判断。API Key 只保存在本机用户数据目录。</p>
-      <form id="ai-form" class="form-grid">
+      <form id="ai-form" class="form-grid" aria-labelledby="ai-heading">
         <label>服务商<select id="provider"></select></label>
         <label>模型<input id="model" type="text" list="preset-models"><datalist id="preset-models"></datalist></label>
         <label>API Base URL<input id="base-url" type="url"></label>
         <label>新 API Key（同一地址可留空）<input id="api-key" type="password" autocomplete="off"><span id="key-status"></span></label>
         <div><button type="submit">保存 AI 设置</button> <button id="ai-test" type="button">测试连接</button> <button id="ai-clear-key" type="button">清除密钥</button></div>
       </form>
+      <h2 id="notify-heading">飞书提醒设置</h2>
+      <p class="note">配置飞书群自定义机器人 Webhook（建议同时开启“签名校验”）。Webhook 与签名密钥单独保存，不写入 SQLite 备份。</p>
+      <form id="notify-form" class="form-grid" aria-labelledby="notify-heading">
+        <label class="checkbox"><input id="notify-enabled" type="checkbox">启用飞书机器人提醒</label>
+        <label>飞书 Webhook URL（留空保留已保存地址）<input id="notify-webhook" type="url" autocomplete="off" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..."><span id="notify-webhook-status"></span></label>
+        <label>签名校验密钥 Secret（可选，留空保留）<input id="notify-secret" type="password" autocomplete="off"><span id="notify-secret-status"></span></label>
+        <label>后台访问地址（可选，附在飞书卡片中一键跳转）<input id="notify-dashboard-url" type="url" placeholder="http://192.168.1.50:3000"></label>
+        <label>同类异常告警冷却（分钟）<input id="notify-error-cooldown" type="number" min="1" max="1440" step="1"></label>
+        <label class="checkbox"><input id="notify-quiet-enabled" type="checkbox">启用免打扰时段（北京时间）</label>
+        <label>免打扰开始（HH:mm）<input id="notify-quiet-start" type="text" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="23:00"></label>
+        <label>免打扰结束（HH:mm）<input id="notify-quiet-end" type="text" pattern="([01]\d|2[0-3]):[0-5]\d" placeholder="06:50"></label>
+        <fieldset class="notify-events">
+          <legend>触发提醒的场景（可自由勾选）</legend>
+          <label class="checkbox"><input id="notify-ev-qualified" type="checkbox">发现符合要求的待询价商品（附链接与询价草稿）</label>
+          <label class="checkbox"><input id="notify-ev-proof" type="checkbox">卖家回复识别为 A（有发票）/ B（有官方订单）</label>
+          <label class="checkbox"><input id="notify-ev-all-replies" type="checkbox">所有新录入或同步的卖家回复（含 C/D/E/F/G）</label>
+          <label class="checkbox"><input id="notify-ev-error" type="checkbox">监测任务异常或失败告警</label>
+          <label class="checkbox"><input id="notify-ev-daily" type="checkbox">每日监测完成后推送汇总日报</label>
+        </fieldset>
+        <div><button type="submit">保存飞书设置</button> <button id="notify-test" type="button">发送测试通知</button> <button id="notify-clear" type="button">清除 Webhook 与密钥</button></div>
+      </form>
     </section>
     <section id="backups" class="view"><div class="section-head"><h2>数据库备份</h2><button id="backup-now">立即备份</button></div><p class="note">每日自动备份保留最近 7 份。恢复前会自动另存当前数据库。</p><ul id="backup-list"></ul></section>
     <section id="updates" class="view"><h2>更新中心</h2><p id="version"></p><label>自己的 GitHub Release 仓库<input id="update-repository" placeholder="owner/repository"></label><button id="update-save">保存仓库</button> <button id="update-check">检查更新</button> <button id="update-apply">安装更新</button><pre id="update-info"></pre><p class="note">一键安装用于 portable 部署，升级前自动备份；07:00—08:00 暂停升级。开发源码目录请通过 Git 更新。</p></section>
   </main>
   <dialog id="product-dialog" closedby="any" aria-labelledby="dialog-title"><h2 id="dialog-title"></h2><div id="dialog-content"></div><div class="dialog-actions"><button id="dialog-close" type="button">关闭</button></div></dialog>
+  <dialog id="auth-dialog" closedby="none" aria-labelledby="auth-title">
+    <h2 id="auth-title">请输入访问口令</h2>
+    <p class="note">当前服务已启用访问口令保护（局域网 / Tailscale 模式）。</p>
+    <form id="auth-form" class="form-grid">
+      <label for="auth-password">访问口令<input id="auth-password" type="password" autocomplete="current-password" required autofocus></label>
+      <p id="auth-error" role="alert" class="note"></p>
+      <div class="dialog-actions"><button type="submit">登录</button></div>
+    </form>
+  </dialog>
   <script src="/monitor.js" type="module"></script>
 </body>
 </html>

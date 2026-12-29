@@ -46,6 +46,9 @@ server.lock
 launcher.lock
 config.json.tmp
 config.json
+notify.secret.json
+notify.secret.json.tmp
+deploy/linux/.env
 tasks.json
 tasks.json.backup-*
 .env.*

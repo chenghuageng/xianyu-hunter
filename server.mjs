@@ -15,11 +15,21 @@ import { PROVIDERS, getConfig, saveConfig, getSafeConfig, isConfigured, getCurre
 import { UpdateManager } from './lib/updater.mjs';
 import { createLogger, redact } from './lib/logging.mjs';
 import { buildDailyReport, reportCsv, reportXlsx } from './lib/reports.mjs';
+import { createAccessPolicy, createAuthGate } from './lib/network.mjs';
+import { FeishuNotifier } from './lib/notify.mjs';
 
 const processStartedAt=process.env.XIANYU_MONITOR_STARTED_AT||new Date().toISOString();
 const version=JSON.parse(fs.readFileSync(path.join(projectDir,'package.json'),'utf8')).version;
-const port=Number(process.env.PORT||3000), host='127.0.0.1';
+const port=Number(process.env.PORT||3000);
+const host=(process.env.HOST||'127.0.0.1').trim()||'127.0.0.1';
 if(!Number.isInteger(port)||port<1||port>65535)throw new Error('PORT 无效');
+const allowPrivateNetwork=process.env.ALLOW_PRIVATE_NETWORK==='true';
+const allowedHosts=(process.env.ALLOWED_HOSTS||'').split(',').map(x=>x.trim()).filter(Boolean);
+const allowedOrigins=(process.env.ALLOWED_ORIGINS||'').split(',').map(x=>x.trim()).filter(Boolean);
+const accessPolicy=createAccessPolicy({listenHost:host,port,allowPrivateNetwork,allowedHosts,allowedOrigins});
+const accessPassword=process.env.XIANYU_ACCESS_PASSWORD||'';
+const auth=createAuthGate({password:accessPassword});
+const novncUrl=(()=>{try{const raw=(process.env.XIANYU_NOVNC_URL||'').trim();if(!raw)return '';const u=new URL(raw);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password?u.href:'';}catch{return '';}})();
 const instanceId=process.env.XIANYU_MONITOR_INSTANCE_ID||randomUUID();
 const controlToken=process.env.XIANYU_MONITOR_CONTROL_TOKEN||randomBytes(32).toString('hex');
 const csrfToken=randomBytes(32).toString('hex');
@@ -37,7 +47,10 @@ catch(error){
 const releaseLock=()=>{try{const current=JSON.parse(fs.readFileSync(instanceLock,'utf8'));if(current.instanceId===instanceId)fs.unlinkSync(instanceLock);}catch{}};
 process.on('exit',releaseLock);
 const store=new MonitorStore(undefined,{migrateLegacy:process.env.TEST_MODE!=='true'});
-const logger=createLogger(dataDir,{secrets:()=>[getConfig().apiKey,controlToken,csrfToken]});
+let notifier;
+const allSecrets=()=>[getConfig().apiKey,controlToken,csrfToken,accessPassword,...(notifier?notifier.getSecrets():[])].filter(Boolean);
+const logger=createLogger(dataDir,{secrets:allSecrets});
+notifier=new FeishuNotifier(store,{dataDir,logger});
 // A failed migration can leave valid SQLite pages but incomplete contact history.
 // Do not log raw JSON parser errors: they can contain fragments of old messages.
 const migrationIssue=store.migrationError?'旧任务迁移失败，已暂停监测和联系登记。请检查原 JSON 格式、备份目录权限及磁盘空间，修复后重启。':null;
@@ -49,18 +62,30 @@ server.headersTimeout=66000;
 let maintenance=process.env.XIANYU_MONITOR_UPDATE_BOOT==='1', activeJobs=0, stopping=false, shutdownPending=false, backupTimer;
 const isControl=req=>equalToken(req.headers['x-xianyu-control'],controlToken);
 function equalToken(left,right){if(typeof left!=='string')return false;const a=Buffer.from(left),b=Buffer.from(right);return a.length===b.length&&timingSafeEqual(a,b);}
-function validHost(req){return [host+':'+port,'localhost:'+port].includes(req.headers.host);}
-function validOrigin(req){return !req.headers.origin||[ 'http://'+host+':'+port,'http://localhost:'+port ].includes(req.headers.origin);}
-const wss=new WebSocketServer({server,maxPayload:65536,verifyClient:({req},done)=>done(validHost(req)&&!!req.headers.origin&&validOrigin(req),403)});
+function validHost(req){return accessPolicy.isValidHost(req);}
+function validOrigin(req){return accessPolicy.isValidOrigin(req);}
+const wss=new WebSocketServer({server,maxPayload:65536,verifyClient:({req},done)=>done(validHost(req)&&accessPolicy.isValidOrigin(req,{requireOrigin:true})&&auth.isAuthenticated(req),403)});
 function broadcast(event){
   logger.log(event.event.includes('error')?'ERROR':'INFO',event.event,event.data||{});
   for(const ws of wss.clients)if(ws.readyState===1)ws.send(JSON.stringify(event));
+  if(event.event==='monitor:qualified'&&event.data?.productId){
+    const product=store.getProduct(event.data.productId);
+    if(product)notifier.notifyQualified(product,event.data.inquiryDraft||'').catch(()=>{});
+  }
+  if(event.event==='monitor:reply'&&event.data?.replyId){
+    const product=event.data.productId?store.getProduct(event.data.productId):null;
+    notifier.notifyReply({product,replyId:event.data.replyId,text:event.data.text,classification:event.data.classification}).catch(()=>{});
+  }
   if(event.event==='monitor:finished'){
     activeJobs++;
     Promise.resolve().then(async()=>{
       const report=buildDailyReport(store),dir=path.join(dataDir,'reports');
       fs.mkdirSync(dir,{recursive:true});fs.writeFileSync(path.join(dir,report.day+'.csv'),reportCsv(report));
       fs.writeFileSync(path.join(dir,report.day+'.xlsx'),await reportXlsx(report));
+      if(event.data?.error||(event.data?.stats?.errors||0)>0){
+        await notifier.notifyTaskError({runId:event.data?.runId,error:event.data?.error,stats:event.data?.stats});
+      }
+      await notifier.notifyDailySummary({report,runId:event.data?.runId});
     }).catch(error=>logger.log('ERROR','report:failed',{error:error.message})).finally(()=>{
       activeJobs--;
       maybeCompleteShutdown();
@@ -69,9 +94,14 @@ function broadcast(event){
 }
 const runner=new MonitorRunner(store,{onEvent:broadcast});
 // Imports supply their own details, and use the same two filtering stages without any platform adapter.
-const manualRunner=new MonitorRunner(store,{adapter:{detail:async item=>item},messageAdapter:null});
+const manualRunner=new MonitorRunner(store,{adapter:{detail:async item=>item},messageAdapter:null,onEvent:event=>{
+  if(event.event==='monitor:qualified'&&event.data?.productId){
+    const product=store.getProduct(event.data.productId);
+    if(product)notifier.notifyQualified(product,event.data.inquiryDraft||'').catch(()=>{});
+  }
+}});
 const scheduler=new MonitorScheduler(store,runner);
-function fail(res,error,status=400){logger.log(status>=500?'ERROR':'WARNING','api:error',{error:error.message});res.status(status).json({error:redact(error.message||String(error),[getConfig().apiKey,controlToken,csrfToken])});}
+function fail(res,error,status=400){logger.log(status>=500?'ERROR':'WARNING','api:error',{error:error.message});res.status(status).json({error:redact(error.message||String(error),allSecrets())});}
 const route=fn=>(req,res,next)=>Promise.resolve().then(()=>fn(req,res)).catch(next);
 const job=fn=>route(async(req,res)=>{activeJobs++;try{return await fn(req,res);}finally{activeJobs--;maybeCompleteShutdown();}});
 function requireIdle(){if(runner.running||activeJobs>0)throw new Error('任务或数据操作进行中，请稍后再试');}
@@ -91,23 +121,48 @@ app.use((req,res,next)=>{
   res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');
   res.setHeader('X-Frame-Options','DENY');res.setHeader('Cache-Control','no-store');
   res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
-  if(!validHost(req)||!validOrigin(req))return res.status(403).json({error:'仅允许本机同源请求'});
+  if(!validHost(req)||!validOrigin(req))return res.status(403).json({error:'仅允许本机或已授权内网同源请求'});
+  const control=isControl(req)&&req.path.startsWith('/api/service/');
+  const publicAuthPath=['/api/health','/api/session','/api/auth/login','/api/auth/logout'].includes(req.path);
+  if(auth.enabled&&req.path.startsWith('/api/')&&!publicAuthPath&&!control&&!auth.isAuthenticated(req)){
+    return res.status(401).json({error:'请先输入访问口令登录',authRequired:true});
+  }
   if(!['GET','HEAD','OPTIONS'].includes(req.method)){
-    const control=isControl(req)&&req.path.startsWith('/api/service/');
-    if(!control&&!equalToken(req.headers['x-csrf-token'],csrfToken))return res.status(403).json({error:'页面会话已失效，请刷新'});
-    if(migrationIssue&&!['/api/service/stop','/api/service/restart','/api/monitor/backups','/api/monitor/backups/restore'].includes(req.path))return res.status(503).json({error:migrationIssue});
-    if(maintenance&&!req.path.startsWith('/api/service/'))return res.status(503).json({error:'维护期间暂停数据写入'});
+    const loginPost=req.path==='/api/auth/login';
+    if(!control&&!loginPost&&!equalToken(req.headers['x-csrf-token'],csrfToken))return res.status(403).json({error:'页面会话已失效，请刷新'});
+    if(migrationIssue&&!['/api/service/stop','/api/service/restart','/api/monitor/backups','/api/monitor/backups/restore','/api/auth/login','/api/auth/logout'].includes(req.path))return res.status(503).json({error:migrationIssue});
+    if(maintenance&&!req.path.startsWith('/api/service/')&&!req.path.startsWith('/api/auth/'))return res.status(503).json({error:'维护期间暂停数据写入'});
   }
   next();
 });
 app.use(express.json({limit:'2mb'}));
 // Body parsing is asynchronous; check again if a backup/upgrade started during upload.
-app.use((req,res,next)=>maintenance&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!req.path.startsWith('/api/service/')
+app.use((req,res,next)=>maintenance&&!['GET','HEAD','OPTIONS'].includes(req.method)&&!req.path.startsWith('/api/service/')&&!req.path.startsWith('/api/auth/')
   ? res.status(503).json({error:'维护期间暂停数据写入'}) : next());
 app.get('/',(_req,res)=>res.redirect('/monitor.html'));
 app.get('/index.html',(_req,res)=>res.redirect('/monitor.html#archive'));
 app.use(express.static(path.join(projectDir,'public'),{index:false}));
-app.get('/api/session',(_req,res)=>res.json({csrfToken}));
+app.get('/api/session',(req,res)=>{
+  const authenticated=auth.isAuthenticated(req);
+  res.json(authenticated?{csrfToken,authRequired:auth.enabled,authenticated:true}:{authRequired:true,authenticated:false});
+});
+app.post('/api/auth/login',route((req,res)=>{
+  if(!auth.enabled)return res.json({ok:true,csrfToken,authRequired:false});
+  if(!auth.checkRateLimit(req))return res.status(429).json({error:'尝试次数过多，请 5 分钟后再试'});
+  if(!auth.verifyPassword(req.body?.password)){
+    auth.recordFailure(req);
+    logger.log('WARNING','auth:failed',{});
+    return res.status(401).json({error:'访问口令错误'});
+  }
+  auth.clearFailures(req);
+  auth.issueSession(res,req);
+  logger.log('INFO','auth:login',{});
+  res.json({ok:true,csrfToken,authRequired:true});
+}));
+app.post('/api/auth/logout',route((req,res)=>{
+  auth.clearSession(req,res);
+  res.json({ok:true});
+}));
 app.get('/api/health',(_req,res)=>{
   if(migrationIssue)return res.status(503).json({ok:false,app:'XianyuMonitor',version,instanceId,pid:process.pid,database:'migration_error',maintenance,issue:migrationIssue});
   try{const ok=store.db.prepare('PRAGMA quick_check').get().quick_check==='ok';res.status(ok?200:503).json({ok,app:'XianyuMonitor',version,instanceId,pid:process.pid,database:ok?'ok':'error',maintenance});}
@@ -127,7 +182,7 @@ for(const command of ['stop','restart'])app.post('/api/service/'+command,route((
     child.unref();
   }else setTimeout(shutdown,100).unref();
 }));
-app.get('/api/capabilities',(_req,res)=>res.json({...runner.adapter.capabilities,productionMode:process.env.PRODUCTION_MODE==='true',testMode:process.env.TEST_MODE==='true'}));
+app.get('/api/capabilities',(_req,res)=>res.json({...runner.adapter.capabilities,productionMode:process.env.PRODUCTION_MODE==='true',testMode:process.env.TEST_MODE==='true',platform:process.platform,allowPrivateNetwork:accessPolicy.allowPrivateNetwork,authRequired:auth.enabled,novncUrl}));
 app.get('/api/monitor/settings',(_req,res)=>res.json(getMonitorSettings(store)));
 app.put('/api/monitor/settings',route((req,res)=>res.json(saveMonitorSettings(store,req.body))));
 app.get('/api/monitor/dashboard',(_req,res)=>{const b=todayBounds();res.json({...store.dashboard(b.start,b.end),nextRun:scheduler.nextRun(),running:runner.running,day:b.day});});
@@ -213,8 +268,12 @@ app.post('/api/monitor/replies/manual',job(async(req,res)=>{
   if(typeof req.body.text!=='string'||!req.body.text.trim()||req.body.text.length>10000)throw new Error('回复内容应为 1—10000 字');
   const classification=await analyzeReply(req.body.text);
   const id=store.addReply({sellerId:p.seller_id,productId:p.id,text:req.body.text,classification});
+  notifier.notifyReply({product:store.getProduct(p.id),replyId:id,text:req.body.text,classification}).catch(()=>{});
   res.json({ok:true,id,classification});
 }));
+app.get('/api/notify/settings',(_req,res)=>res.json(notifier.getSafeSettings()));
+app.put('/api/notify/settings',route((req,res)=>res.json(notifier.saveSettings(req.body))));
+app.post('/api/notify/test',job(async(_req,res)=>res.json(await notifier.sendTest())));
 app.get('/api/monitor/logs',route((req,res)=>res.json(logger.read({...pagination(req),level:req.query.level}))));
 app.get('/api/monitor/backups',(_req,res)=>res.json(store.listBackups()));
 app.post('/api/monitor/backups',job(async(_req,res)=>res.json({ok:true,filename:path.basename(await store.backup({prefix:'manual',keep:20}))})));

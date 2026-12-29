@@ -97,7 +97,7 @@ node scripts/build-portable.mjs
 
 - [需求基线与验收清单](docs/REQUIREMENTS.md)
 - [架构说明](docs/ARCHITECTURE.md)
-- [部署](docs/DEPLOYMENT.md)、[升级](docs/UPDATE.md)、[数据迁移](docs/DATA-MIGRATION.md)
+- [部署](docs/DEPLOYMENT.md)、[Linux / Docker / 飞书部署](docs/LINUX-DEPLOYMENT.md)、[升级](docs/UPDATE.md)、[数据迁移](docs/DATA-MIGRATION.md)
 - [测试方法](docs/TESTING.md)、[测试报告](docs/TEST-REPORT.md)
 - [安全说明](docs/SECURITY.md)、[故障排查](docs/TROUBLESHOOTING.md)
 - [初始审计](docs/CURRENT-STATE.md)、[风险清单](docs/RISKS.md)

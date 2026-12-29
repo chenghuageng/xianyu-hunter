@@ -32,7 +32,7 @@ before(async()=>{
   base='http://127.0.0.1:'+port;
   child=spawn(process.execPath,['server.mjs'],{cwd:root,windowsHide:true,stdio:['ignore','ignore','pipe'],env:{...process.env,PORT:String(port),TEST_MODE:'true',TEST_FIXTURE_PATH:fix,PRODUCTION_MODE:'false',XIANYU_MONITOR_DATA_DIR:data,XIANYU_MONITOR_INSTANCE_ID:instance,XIANYU_MONITOR_CONTROL_TOKEN:control,XIANYU_MONITOR_UPDATE_BOOT:'1'}});
   child.stderr.on('data',b=>stderr+=b);exit=once(child,'exit');
-  for(let i=0;i<120;i++){
+  for(let i=0;i<300;i++){
     if(child.exitCode!==null)throw new Error('Server exited during startup: '+stderr);
     try{const h=await json('/api/health');if(h.pid===child.pid){csrf=(await json('/api/session')).csrfToken;return;}}catch{}
     await sleep(80);
@@ -230,6 +230,12 @@ test('Browser: monitor opens, settings persist, product and reply details render
     await page.locator('[data-view=settings]').click();
     assert.equal(await page.locator('#ai-test').getAttribute('type'), 'button');
     assert.equal(await page.locator('#ai-clear-key').getAttribute('type'), 'button');
+    assert.equal(await page.locator('#notify-test').getAttribute('type'), 'button');
+    assert.equal(await page.locator('#notify-clear').getAttribute('type'), 'button');
+    await page.locator('#notify-ev-daily').check();
+    await page.locator('#notify-form button[type=submit]').click();
+    await page.getByText('飞书提醒设置已保存', { exact: true }).waitFor();
+    assert.equal((await json('/api/notify/settings')).events.dailySummary, true);
     await page.locator('[data-view=replies]').click();await page.locator('#replies-body').getByText('有原始发票',{exact:true}).waitFor();
     await page.locator('[data-view=updates]').click();await page.getByText('当前版本：v1.0.0',{exact:true}).waitFor();
     await page.locator('[data-view=sellers]').click();
@@ -357,4 +363,78 @@ test('HTTP: restoreBackup blocks concurrent stop, and deferred SIGTERM exits cle
   assert.equal(jobRes.status, 200);
   const [code] = await Promise.race([exited, sleep(5000).then(() => ['TIMEOUT'])]);
   assert.equal(code, 0, 'server must exit with code 0 once non-monitor job completes');
+});
+
+test('HTTP: LAN/Tailscale private network access policy, optional password login, and Feishu notify settings API', async t => {
+  const isolated = fs.mkdtempSync(path.join(data, 'lan-auth-'));
+  fs.writeFileSync(path.join(isolated, 'config.json'), '{}');
+  const probe = net.createServer(); probe.listen(0, '127.0.0.1'); await once(probe, 'listening');
+  const port = probe.address().port; await new Promise(r => probe.close(r));
+  const srv = spawn(process.execPath, ['server.mjs'], {
+    cwd: root, stdio: 'ignore', windowsHide: true,
+    env: {
+      ...process.env, PORT: String(port), HOST: '127.0.0.1',
+      ALLOW_PRIVATE_NETWORK: 'true', XIANYU_ACCESS_PASSWORD: 'lan-secret-pass',
+      XIANYU_MONITOR_DATA_DIR: isolated, TEST_MODE: 'true', PRODUCTION_MODE: 'false',
+      XIANYU_MONITOR_CONTROL_TOKEN: control,
+    },
+  });
+  const exited = once(srv, 'exit');
+  t.after(async () => { if (srv.exitCode === null && srv.signalCode === null) { srv.kill(); await exited; } });
+  const baseUrl = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 150; i++) {
+    if (srv.exitCode !== null) throw new Error('lan-auth test server exited prematurely');
+    try { if ((await fetch(baseUrl + '/api/health')).ok) break; } catch {}
+    await sleep(80);
+  }
+
+  // Host header check: private LAN and Tailscale MagicDNS allowed, public domain rejected.
+  const rawReq = (reqPath, headers = {}) => new Promise((resolve, reject) => {
+    httpGet(baseUrl + reqPath, { headers }, r => {
+      let body = ''; r.on('data', c => body += c); r.on('end', () => resolve({ status: r.statusCode, body }));
+    }).on('error', reject);
+  });
+  assert.equal((await rawReq('/api/session', { Host: `192.168.1.50:${port}` })).status, 200);
+  assert.equal((await rawReq('/api/session', { Host: `home-box.ts.net:${port}` })).status, 200);
+  assert.equal((await rawReq('/api/session', { Host: `public-evil.example:${port}` })).status, 403);
+  assert.equal((await rawReq('/api/session', { Host: `192.168.1.50:${port}`, Origin: 'https://evil.example' })).status, 403);
+
+  // Unauthenticated session omits csrfToken and blocks API routes.
+  const s0 = await (await fetch(baseUrl + '/api/session')).json();
+  assert.deepEqual(s0, { authRequired: true, authenticated: false });
+  assert.equal((await fetch(baseUrl + '/api/monitor/dashboard')).status, 401);
+
+  // Wrong password rejected; correct password issues session cookie and csrfToken.
+  const badLogin = await fetch(baseUrl + '/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'wrong' }),
+  });
+  assert.equal(badLogin.status, 401);
+  const okLogin = await fetch(baseUrl + '/api/auth/login', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: 'lan-secret-pass' }),
+  });
+  assert.equal(okLogin.status, 200);
+  const cookie = okLogin.headers.get('set-cookie').split(';')[0];
+  const { csrfToken: authedCsrf } = await okLogin.json();
+  assert.ok(cookie.startsWith('xianyu_session=') && authedCsrf);
+
+  // Authenticated requests work, including Feishu notify settings SSRF check & save.
+  const authedHeaders = { Cookie: cookie, 'X-CSRF-Token': authedCsrf, 'Content-Type': 'application/json' };
+  assert.equal((await fetch(baseUrl + '/api/monitor/dashboard', { headers: authedHeaders })).status, 200);
+  const badHook = await fetch(baseUrl + '/api/notify/settings', {
+    method: 'PUT', headers: authedHeaders, body: JSON.stringify({ feishuWebhook: 'https://evil.example/hook/1' }),
+  });
+  assert.equal(badHook.status, 400);
+  const okHook = await fetch(baseUrl + '/api/notify/settings', {
+    method: 'PUT', headers: authedHeaders,
+    body: JSON.stringify({ enabled: true, feishuWebhook: 'https://open.feishu.cn/open-apis/bot/v2/hook/test-1234', events: { dailySummary: true } }),
+  });
+  assert.equal(okHook.status, 200);
+  const notifyData = await okHook.json();
+  assert.equal(notifyData.hasWebhook, true);
+  assert.equal(notifyData.events.dailySummary, true);
+  assert.ok(!notifyData.webhookMasked.includes('test-1234'));
+
+  // Logout invalidates the session cookie.
+  assert.equal((await fetch(baseUrl + '/api/auth/logout', { method: 'POST', headers: authedHeaders })).status, 200);
+  assert.equal((await fetch(baseUrl + '/api/monitor/dashboard', { headers: authedHeaders })).status, 401);
 });

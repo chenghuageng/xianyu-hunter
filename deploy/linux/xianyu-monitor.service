@@ -1,0 +1,28 @@
+[Unit]
+Description=Xianyu Monitor Local Web Service (Mi 12S Pro)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xianyu
+Group=xianyu
+WorkingDirectory=/opt/xianyu-monitor
+EnvironmentFile=/etc/xianyu-monitor/env
+Environment=NODE_ENV=production
+Environment=TZ=Asia/Shanghai
+ExecStart=/usr/bin/node /opt/xianyu-monitor/server.mjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# 基础安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/xianyu-monitor
+
+[Install]
+WantedBy=multi-user.target

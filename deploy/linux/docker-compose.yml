@@ -1,0 +1,23 @@
+services:
+  xianyu-monitor:
+    build:
+      context: ../..
+      dockerfile: deploy/linux/Dockerfile
+    container_name: xianyu-monitor
+    restart: unless-stopped
+    shm_size: "1gb"
+    env_file:
+      - .env
+    environment:
+      - XIANYU_MONITOR_DATA_DIR=/data
+      - TZ=Asia/Shanghai
+    ports:
+      # 如需仅绑定局域网或 Tailscale 网卡，可改为 "192.168.1.50:3000:3000" 或 "100.x.y.z:3000:3000"
+      - "${WEB_BIND_IP:-0.0.0.0}:${PORT:-3000}:${PORT:-3000}"
+      # noVNC 远程浏览器端口（仅内网 / Tailscale 使用，不要映射到公网）
+      - "${NOVNC_BIND_IP:-0.0.0.0}:6080:6080"
+    volumes:
+      - xianyu_data:/data
+
+volumes:
+  xianyu_data:

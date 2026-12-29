@@ -8,17 +8,29 @@ const capabilityNames = {test:'模拟',verified:'已验证',unverified:'未验�
 const runNames = {running:'运行中',completed:'已完成',interrupted:'中断待恢复',error:'异常'};
 let providerPresets = [];
 let productRows = [];
+let serverPlatform = 'win32';
 const offsets={products:0,sellers:0,contacts:0,replies:0,runs:0};
 const paginationControls={};
 let dialogSeq=0;
 let dialogAbort=null;
-const session=fetch('/api/session').then(r=>r.json());
+let sessionPromise=fetch('/api/session').then(r=>r.json());
 function safeUrl(value){try{const u=new URL(value);return ['http:','https:'].includes(u.protocol)&&!u.username&&!u.password?u.href:null}catch{return null}}
 
+function requireLogin() {
+  const dlg=$('auth-dialog');
+  if(!dlg.open)dlg.showModal();
+  $('auth-password').focus();
+}
+
 async function api(url, options={}) {
-  const auth=await session;
-  const response = await fetch(url, { ...options, headers:{'Content-Type':'application/json','X-CSRF-Token':auth.csrfToken,...options.headers} });
+  const auth=await sessionPromise;
+  const headers={'Content-Type':'application/json',...(auth.csrfToken?{'X-CSRF-Token':auth.csrfToken}:{}),...options.headers};
+  const response = await fetch(url, { ...options, headers });
   const data = await response.json();
+  if (response.status === 401 && data.authRequired) {
+    requireLogin();
+    throw new Error(data.error || '请先输入访问口令登录');
+  }
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
 }
@@ -153,7 +165,24 @@ async function settings() {
   for(const p of providerPresets)$('provider').append(new Option(p.name,p.id));
   const ai=await api('/api/config');$('provider').value=ai.provider;$('model').value=ai.model;
   showModelOptions(providerPresets.find(p=>p.id===ai.provider));
-  $('base-url').value=ai.baseUrl;$('api-key').value='';$('key-status').textContent=ai.hasKey?`已保存 ${ai.apiKey}`:'未设置';
+  $('base-url').value=ai.baseUrl;$('api-key').value='';
+  $('key-status').textContent=ai.hasKey?(ai.keySource==='env'?`已通过环境变量配置 ${ai.apiKey}`:`已保存 ${ai.apiKey}`):'未设置';
+  const n=await api('/api/notify/settings');
+  $('notify-enabled').checked=Boolean(n.enabled);
+  $('notify-webhook').value='';
+  $('notify-webhook-status').textContent=n.hasWebhook?(n.webhookSource==='env'?`已通过环境变量配置 ${n.webhookMasked}`:`已保存 ${n.webhookMasked}`):'未配置 Webhook';
+  $('notify-secret').value='';
+  $('notify-secret-status').textContent=n.hasSecret?(n.secretSource==='env'?'已通过环境变量配置':'已保存签名密钥'):'未设置（可选）';
+  $('notify-dashboard-url').value=n.dashboardUrl||'';
+  $('notify-error-cooldown').value=n.errorCooldownMinutes??30;
+  $('notify-quiet-enabled').checked=Boolean(n.quietHoursEnabled);
+  $('notify-quiet-start').value=n.quietStart||'23:00';
+  $('notify-quiet-end').value=n.quietEnd||'06:50';
+  $('notify-ev-qualified').checked=Boolean(n.events?.qualifiedProduct);
+  $('notify-ev-proof').checked=Boolean(n.events?.proofReply);
+  $('notify-ev-all-replies').checked=Boolean(n.events?.allReplies);
+  $('notify-ev-error').checked=Boolean(n.events?.taskError);
+  $('notify-ev-daily').checked=Boolean(n.events?.dailySummary);
 }
 
 function showModelOptions(provider){
@@ -224,18 +253,77 @@ $('settings-form').addEventListener('submit',async e=>{e.preventDefault();const 
 $('ai-form').addEventListener('submit',async e=>{e.preventDefault();const s={provider:$('provider').value,model:$('model').value,baseUrl:$('base-url').value};if($('api-key').value)s.apiKey=$('api-key').value;try{await api('/api/config',{method:'POST',body:JSON.stringify(s)});notice('AI 设置已保存',true);await settings()}catch(err){notice(err.message)}});
 $('ai-test').addEventListener('click',async()=>{notice('正在测试 AI 连接…',true);try{const r=await api('/api/config/test',{method:'POST'});notice(r.ok?`AI 连接正常（HTTP ${r.status}）`:`AI 服务返回异常（HTTP ${r.status}）`,r.ok)}catch(err){notice(err.message)}});
 $('ai-clear-key').addEventListener('click',async()=>{if(!confirm('确认清除本机已保存的 AI API Key？'))return;try{await api('/api/config',{method:'POST',body:JSON.stringify({apiKey:''})});notice('已清除 API Key',true);await settings()}catch(err){notice(err.message)}});
+$('notify-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  const payload={
+    enabled:$('notify-enabled').checked,
+    dashboardUrl:$('notify-dashboard-url').value.trim(),
+    errorCooldownMinutes:Number($('notify-error-cooldown').value),
+    quietHoursEnabled:$('notify-quiet-enabled').checked,
+    quietStart:$('notify-quiet-start').value.trim(),
+    quietEnd:$('notify-quiet-end').value.trim(),
+    events:{
+      qualifiedProduct:$('notify-ev-qualified').checked,
+      proofReply:$('notify-ev-proof').checked,
+      allReplies:$('notify-ev-all-replies').checked,
+      taskError:$('notify-ev-error').checked,
+      dailySummary:$('notify-ev-daily').checked,
+    },
+  };
+  if($('notify-webhook').value.trim())payload.feishuWebhook=$('notify-webhook').value.trim();
+  if($('notify-secret').value.trim())payload.feishuSecret=$('notify-secret').value.trim();
+  try{await api('/api/notify/settings',{method:'PUT',body:JSON.stringify(payload)});notice('飞书提醒设置已保存',true);await settings()}catch(err){notice(err.message)}
+});
+$('notify-test').addEventListener('click',async()=>{notice('正在发送飞书测试通知…',true);try{await api('/api/notify/test',{method:'POST'});notice('飞书测试通知发送成功，请在群聊查看',true)}catch(err){notice(err.message)}});
+$('notify-clear').addEventListener('click',async()=>{if(!confirm('确认清除已保存的飞书 Webhook 与签名密钥？'))return;try{await api('/api/notify/settings',{method:'PUT',body:JSON.stringify({enabled:false,clearWebhook:true,clearSecret:true})});notice('已清除飞书 Webhook 与密钥',true);await settings()}catch(err){notice(err.message)}});
 $('backup-now').addEventListener('click',async()=>{try{await api('/api/monitor/backups',{method:'POST'});notice('备份已创建',true);await backups()}catch(e){notice(e.message)}});
 $('dialog-close').addEventListener('click',()=>$('product-dialog').close());
 $('product-dialog').addEventListener('close',()=>{dialogSeq++;dialogAbort?.abort();dialogAbort=null;});
-api('/api/capabilities').then(c=>{$('capability').textContent=`搜索：${capabilityNames[c.search]} · 消息：${capabilityNames[c.message]} · 回复：${capabilityNames[c.reply]} · ${c.testMode?'测试模式':'本地模式'}`}).catch(e=>notice(e.message));
-async function updates(){const u=await api('/api/updates');$('version').textContent=`当前版本：v${u.currentVersion}`;$('update-repository').value=u.repository||'';$('update-info').textContent=u.latest?`最新版本：${u.latest.version}\n发布日期：${stamp(u.latest.publishedAt)}\n${u.latest.notes||''}`:'尚未检查新版本';if(u.lastJob)$('update-info').textContent+='\n上次更新：'+JSON.stringify(u.lastJob);$('update-apply').disabled=!u.latest?.available||u.busy||!u.portable||u.blockedWindow;}
+$('auth-dialog').addEventListener('cancel',e=>e.preventDefault());
+$('auth-form').addEventListener('submit',async e=>{
+  e.preventDefault();
+  $('auth-error').textContent='';
+  try{
+    const res=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:$('auth-password').value})});
+    const data=await res.json();
+    if(!res.ok)throw new Error(data.error||`HTTP ${res.status}`);
+    $('auth-password').value='';
+    sessionPromise=Promise.resolve({csrfToken:data.csrfToken,authRequired:true,authenticated:true});
+    $('auth-dialog').close();
+    $('auth-logout').hidden=false;
+    await initApp();
+  }catch(err){$('auth-error').textContent=err.message;}
+});
+$('auth-logout').addEventListener('click',async()=>{
+  try{await api('/api/auth/logout',{method:'POST'});}catch{}
+  sessionPromise=Promise.resolve({authRequired:true,authenticated:false});
+  $('auth-logout').hidden=true;
+  requireLogin();
+});
+async function loadCapabilities(){
+  const c=await api('/api/capabilities');
+  serverPlatform=c.platform||'win32';
+  const el=$('capability');
+  el.textContent=`搜索：${capabilityNames[c.search]} · 消息：${capabilityNames[c.message]} · 回复：${capabilityNames[c.reply]} · ${c.testMode?'测试模式':'本地模式'}`;
+  if(c.novncUrl&&safeUrl(c.novncUrl)){
+    const link=document.createElement('a');link.href=safeUrl(c.novncUrl);link.textContent='远程浏览器 (noVNC)';link.target='_blank';link.rel='noopener noreferrer';el.append(link);
+  }
+}
+async function updates(){const u=await api('/api/updates');$('version').textContent=`当前版本：v${u.currentVersion}`;$('update-repository').value=u.repository||'';$('update-info').textContent=u.latest?`最新版本：${u.latest.version}\n发布日期：${stamp(u.latest.publishedAt)}\n${u.latest.notes||''}`:'尚未检查新版本';if(serverPlatform!=='win32')$('update-info').textContent+='\n提示：Linux / Docker 环境请通过 git pull + 重启 systemd 或重建容器升级。';if(u.lastJob)$('update-info').textContent+='\n上次更新：'+JSON.stringify(u.lastJob);$('update-apply').disabled=!u.latest?.available||u.busy||!u.portable||u.blockedWindow;}
 for(const view of Object.keys(offsets)){const controls=document.createElement('div');controls.className='pagination';const label=document.createElement('span');label.textContent='第 1 页';const prev=button('上一页',()=>{offsets[view]=Math.max(0,offsets[view]-50);load(view)});prev.disabled=true;const next=button('下一页',()=>{offsets[view]+=50;load(view)});paginationControls[view]={prev,next,label};controls.append(prev,label,next);(view==='runs'?$('runs-pagination'):$(view)).append(controls);}
 $('import-submit').addEventListener('click',async()=>{try{const items=JSON.parse($('import-items').value);const r=await api('/api/monitor/import',{method:'POST',body:JSON.stringify({items})});notice(`导入 ${r.count} 件，新增 ${r.created} 件`,true);await products()}catch(e){notice(e.message)}});
 $('update-save').addEventListener('click',async()=>{try{await api('/api/updates/repository',{method:'PUT',body:JSON.stringify({repository:$('update-repository').value.trim()})});notice('更新仓库已保存',true);await updates()}catch(e){notice(e.message)}});
 $('update-check').addEventListener('click',async()=>{try{await api('/api/updates/check',{method:'POST'});await updates()}catch(e){notice(e.message)}});
 $('update-apply').addEventListener('click',async()=>{if(!confirm('将暂停任务、备份数据并安装新版本，继续吗？'))return;try{await api('/api/updates/apply',{method:'POST'});notice('更新已启动，服务恢复后请刷新页面',true)}catch(e){notice(e.message)}});
 for(const action of ['stop','restart'])$('service-'+action).addEventListener('click',async()=>{if(!confirm(action==='stop'?'确认退出后台服务？关闭浏览器后定时任务也将停止。':'确认重启后台服务？'))return;try{await api('/api/service/'+action,{method:'POST'});notice(action==='stop'?'后台正在退出。双击启动脚本可再次启动。':'后台正在重启，请稍后刷新页面。',true)}catch(e){notice(e.message)}});
-if(location.hash==='#archive')document.querySelector('[data-view="archive"]').click();else load('dashboard');
+async function initApp(){
+  const s=await sessionPromise;
+  if(s.authRequired&&!s.authenticated){requireLogin();return;}
+  $('auth-logout').hidden=!s.authRequired;
+  loadCapabilities().catch(e=>notice(e.message));
+  if(location.hash==='#archive')document.querySelector('[data-view="archive"]').click();else load('dashboard');
+}
+initApp();
 
 $('historical-contacts-form').addEventListener('submit', async event => {
   event.preventDefault();

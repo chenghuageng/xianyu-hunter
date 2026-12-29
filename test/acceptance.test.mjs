@@ -950,3 +950,103 @@ test('二轮复查回归: 后续 C 回复不降级 A 状态、restoreBackup 回�
   await scheduler.tick();
   assert.ok(store.listRuns().some(r => r.scheduled_time === '2026-11-05T23:45:00+08:00'));
 });
+
+test('Linux 内网与 Tailscale 访问控制策略校验私网/MagicDNS 白名单并阻断公网与跨站 Origin', async () => {
+  const { isPrivateOrTailscaleHost, createAccessPolicy } = await import('../lib/network.mjs');
+  for (const h of ['127.0.0.1', 'localhost', '192.168.1.50', '10.0.0.15', '172.16.8.1', '100.64.0.12', '100.127.255.254', 'home-box.ts.net', 'nas.local', 'fd7a:115c:a1e0::1']) {
+    assert.equal(isPrivateOrTailscaleHost(h), true, h);
+  }
+  for (const h of ['8.8.8.8', '100.63.0.1', '100.128.0.1', '172.32.0.1', 'evil.example', 'not-local.test', 'fake.ts.net.evil.com']) {
+    assert.equal(isPrivateOrTailscaleHost(h), false, h);
+  }
+  const localOnly = createAccessPolicy({ listenHost: '127.0.0.1', port: 3000, allowPrivateNetwork: false });
+  assert.equal(localOnly.isValidHost({ headers: { host: '127.0.0.1:3000' } }), true);
+  assert.equal(localOnly.isValidHost({ headers: { host: '192.168.1.50:3000' } }), false);
+
+  const lanPolicy = createAccessPolicy({ listenHost: '0.0.0.0', port: 3000, allowPrivateNetwork: true });
+  assert.equal(lanPolicy.isValidHost({ headers: { host: '192.168.1.50:3000' } }), true);
+  assert.equal(lanPolicy.isValidHost({ headers: { host: 'home-box.ts.net:3000' } }), true);
+  assert.equal(lanPolicy.isValidHost({ headers: { host: 'not-local.test:3000' } }), false);
+  assert.equal(lanPolicy.isValidOrigin({ headers: { host: '192.168.1.50:3000', origin: 'http://192.168.1.50:3000' } }), true);
+  assert.equal(lanPolicy.isValidOrigin({ headers: { host: '192.168.1.50:3000', origin: 'http://192.168.1.50:8080' } }), false);
+  assert.equal(lanPolicy.isValidOrigin({ headers: { host: '192.168.1.50:3000', origin: 'https://evil.example' } }), false);
+});
+
+test('飞书通知模块: Webhook SSRF 校验、签名算法、密钥隔离、事件开关、去重冷却与免打扰', async t => {
+  const { createHmac } = await import('node:crypto');
+  const { FeishuNotifier, validateFeishuWebhook, signFeishu, isQuietTime } = await import('../lib/notify.mjs');
+  assert.equal(validateFeishuWebhook('https://open.feishu.cn/open-apis/bot/v2/hook/abc-123'), 'https://open.feishu.cn/open-apis/bot/v2/hook/abc-123');
+  assert.equal(validateFeishuWebhook('https://open.larksuite.com/open-apis/bot/v2/hook/xyz'), 'https://open.larksuite.com/open-apis/bot/v2/hook/xyz');
+  for (const bad of ['http://open.feishu.cn/open-apis/bot/v2/hook/abc', 'https://evil.example/open-apis/bot/v2/hook/abc', 'https://open.feishu.cn/other/path', 'https://open.feishu.cn/open-apis/bot/v2/hook/']) {
+    assert.throws(() => validateFeishuWebhook(bad), /飞书 Webhook/, bad);
+  }
+  const signed = signFeishu('my-secret', 1700000000);
+  const expected = createHmac('sha256', '1700000000\nmy-secret').update('').digest('base64');
+  assert.deepEqual(signed, { timestamp: '1700000000', sign: expected });
+  assert.equal(isQuietTime({ quietHoursEnabled: true, quietStart: '23:00', quietEnd: '06:50' }, new Date('2026-11-05T23:30:00+08:00')), true);
+  assert.equal(isQuietTime({ quietHoursEnabled: true, quietStart: '23:00', quietEnd: '06:50' }, new Date('2026-11-05T07:00:00+08:00')), false);
+
+  const { store, directory } = fixture(t);
+  let nowTime = new Date('2026-11-05T07:30:00+08:00');
+  const sentBodies = [];
+  let nextResponse = { code: 0, msg: 'success' };
+  const notifier = new FeishuNotifier(store, {
+    dataDir: directory,
+    clock: () => nowTime,
+    fetchImpl: async (_url, opts) => {
+      sentBodies.push(JSON.parse(opts.body));
+      return new Response(JSON.stringify(nextResponse), { status: 200 });
+    },
+  });
+  const hook = 'https://open.feishu.cn/open-apis/bot/v2/hook/secret-hook-9999';
+  const saved = notifier.saveSettings({
+    enabled: true,
+    feishuWebhook: hook,
+    feishuSecret: 'feishu-sign-secret',
+    dashboardUrl: 'http://192.168.1.50:3000/',
+    errorCooldownMinutes: 30,
+    quietHoursEnabled: true,
+    quietStart: '23:00',
+    quietEnd: '06:50',
+    events: { qualifiedProduct: true, proofReply: true, allReplies: false, taskError: true, dailySummary: false },
+  });
+  assert.equal(saved.hasWebhook, true);
+  assert.equal(saved.hasSecret, true);
+  assert.ok(!JSON.stringify(saved).includes('secret-hook-9999'));
+  assert.ok(!JSON.stringify(store.getSetting('notify')).includes('secret-hook-9999'));
+  assert.equal(saved.dashboardUrl, 'http://192.168.1.50:3000');
+
+  // Test notification succeeds with valid signature.
+  await notifier.sendTest();
+  assert.equal(sentBodies.length, 1);
+  assert.equal(sentBodies[0].msg_type, 'interactive');
+  assert.ok(sentBodies[0].sign && sentBodies[0].timestamp);
+
+  // Qualified product dedupes on repeated call.
+  const prod = store.upsertProduct(phone(), nowTime).product;
+  assert.equal((await notifier.notifyQualified(prod, '请问有发票吗？')).sent, true);
+  assert.equal((await notifier.notifyQualified(prod, '请问有发票吗？')).skipped, 'deduped');
+
+  // Proof reply (A) notifies, while F reply is skipped when allReplies=false.
+  assert.equal((await notifier.notifyReply({ product: prod, replyId: 1, text: '有发票', classification: classifyReply('有发票') })).sent, true);
+  assert.equal((await notifier.notifyReply({ product: prod, replyId: 2, text: '手机还在', classification: classifyReply('手机还在') })).skipped, 'event_disabled');
+
+  // Error alert respects cooldown window.
+  assert.equal((await notifier.notifyTaskError({ runId: 1, error: '网络超时', stats: { errors: 1 } })).sent, true);
+  assert.equal((await notifier.notifyTaskError({ runId: 2, error: '网络超时', stats: { errors: 1 } })).skipped, 'deduped');
+  nowTime = new Date('2026-11-05T08:05:00+08:00');
+  assert.equal((await notifier.notifyTaskError({ runId: 3, error: '网络超时', stats: { errors: 1 } })).sent, true);
+
+  // Quiet hours suppress automatic alerts but sendTest still works.
+  nowTime = new Date('2026-11-05T23:30:00+08:00');
+  assert.equal((await notifier.notifyTaskError({ runId: 4, error: '深夜错误', stats: { errors: 1 } })).skipped, 'quiet_hours');
+  assert.equal((await notifier.sendTest()).ok, true);
+
+  // Non-zero Feishu JSON code fails cleanly.
+  nextResponse = { code: 19021, msg: 'sign match fail' };
+  await assert.rejects(() => notifier.sendTest(), /19021/);
+
+  // Clearing webhook and secret works cleanly.
+  const cleared = notifier.saveSettings({ clearWebhook: true, clearSecret: true, enabled: false });
+  assert.deepEqual([cleared.hasWebhook, cleared.hasSecret, cleared.enabled], [false, false, false]);
+});
